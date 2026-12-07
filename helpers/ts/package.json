@@ -1,0 +1,15 @@
+{
+  "name": "ldbg-ts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency single-file TypeScript/Browser helper for ldbg local debugger",
+  "type": "module",
+  "main": "../../dist/helpers/ts/ldbg.js",
+  "types": "../../dist/helpers/ts/ldbg.d.ts",
+  "exports": {
+    ".": {
+      "types": "../../dist/helpers/ts/ldbg.d.ts",
+      "import": "../../dist/helpers/ts/ldbg.js"
+    }
+  }
+}
