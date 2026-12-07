@@ -856,3 +856,190 @@ test('supports :memory:, env-var default dbPath resolution, query filters/pagina
   assert.equal(envDb.getHealth().dbPath, customEnvPath);
   envDb.close();
 });
+
+test('pruneRetention vacuums age-freed pages before size trimming so valid recent runs survive', (t) => {
+  const dbPath = makeTempDbPath(t);
+  const db = openDatabase(dbPath);
+  t.after(() => db.close());
+
+  const now = Date.now();
+  const expiredTs = now - 9 * 86_400_000;
+  const bigChunk = 'y'.repeat(30_000);
+
+  for (let i = 0; i < 4; i++) {
+    const rid = `expired-run-${i}`;
+    const tid = `a${String(i).padStart(31, '0')}`;
+    db.ingest({
+      run: {
+        id: rid,
+        project: 'prune-vacuum',
+        runtime: 'python',
+        startedAt: expiredTs + i * 100,
+        endedAt: expiredTs + i * 100 + 50,
+        exitCode: 0,
+      },
+      traces: [
+        {
+          traceId: tid,
+          runId: rid,
+          project: 'prune-vacuum',
+          name: `old-${i}`,
+          status: 'ok',
+          startedAt: expiredTs + i * 100,
+          durationMs: 50,
+        },
+      ],
+      spans: [
+        {
+          spanId: `b${String(i).padStart(15, '0')}`,
+          traceId: tid,
+          parentSpanId: null,
+          runId: rid,
+          project: 'prune-vacuum',
+          kind: 'fn',
+          name: `old-${i}`,
+          status: 'ok',
+          startedAt: expiredTs + i * 100,
+          durationMs: 50,
+          output: { chunk: `${bigChunk}-${i}` },
+        },
+      ],
+      events: [
+        {
+          runId: rid,
+          traceId: tid,
+          project: 'prune-vacuum',
+          level: 'info',
+          source: 'sdk',
+          message: `old-msg-${i} ${bigChunk}`,
+          createdAt: expiredTs + i * 100,
+        },
+      ],
+    });
+  }
+
+  const recentTraceId = 'f'.repeat(32);
+  db.ingest({
+    run: {
+      id: 'recent-valid-run',
+      project: 'prune-vacuum',
+      runtime: 'node',
+      startedAt: now - 2000,
+      endedAt: now - 1000,
+      exitCode: 0,
+    },
+    traces: [
+      {
+        traceId: recentTraceId,
+        runId: 'recent-valid-run',
+        project: 'prune-vacuum',
+        name: 'recent-valid',
+        status: 'ok',
+        startedAt: now - 2000,
+        durationMs: 100,
+      },
+    ],
+  });
+
+  db.close();
+  const sizeBefore = fs.statSync(dbPath).size;
+  const db2 = openDatabase(dbPath);
+  t.after(() => db2.close());
+
+  const targetMaxBytes = Math.floor(sizeBefore * 0.6);
+  const res = db2.pruneRetention(7, targetMaxBytes);
+  assert.equal(res.deletedTraces, 4);
+  assert.equal(res.deletedEvents, 4);
+  assert.ok(
+    db2.getTraceDetail(recentTraceId),
+    'recent valid completed run should survive when age pruning frees enough space',
+  );
+  assert.ok(fs.statSync(dbPath).size <= targetMaxBytes);
+});
+
+test('collapsedTraceRedirects evicts expired and oldest entries beyond MAX_BURST_CACHE', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+
+  db.ingest({
+    run: {
+      id: 'run-redir-cap',
+      project: 'redir-app',
+      runtime: 'node',
+      startedAt: 10_000,
+    },
+  });
+
+  // Ingest 4150 identical traces in one batch inside the 2s burst window:
+  // traces 10..4149 (4140 > 4096) are collapsed and recorded in collapsedTraceRedirects.
+  const traces = [];
+  for (let i = 0; i < 4150; i++) {
+    traces.push({
+      traceId: `d${String(i).padStart(31, '0')}`,
+      runId: 'run-redir-cap',
+      project: 'redir-app',
+      name: 'sustained-loop',
+      status: 'error' as const,
+      startedAt: 10_000,
+      durationMs: 1,
+    });
+  }
+  db.ingest({ traces });
+
+  const collapsed = db.queryTraces({ project: 'redir-app' });
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].burstCount, 4150);
+
+  // Newest collapsed trace ID (4149) is still tracked in collapsedTraceRedirects within TTL
+  const recentDupId = `d${String(4149).padStart(31, '0')}`;
+  db.ingest({
+    traces: [
+      {
+        traceId: recentDupId,
+        runId: 'run-redir-cap',
+        project: 'redir-app',
+        name: 'follow-up-recent',
+        status: 'ok',
+        startedAt: 11_000,
+        durationMs: 2,
+      },
+    ],
+  });
+  assert.equal(db.getTraceDetail(recentDupId), null);
+
+  // Earliest collapsed trace ID (10) was evicted when cache exceeded 4096
+  const evictedDupId = `d${String(10).padStart(31, '0')}`;
+  db.ingest({
+    traces: [
+      {
+        traceId: evictedDupId,
+        runId: 'run-redir-cap',
+        project: 'redir-app',
+        name: 'follow-up-evicted',
+        status: 'ok',
+        startedAt: 11_000,
+        durationMs: 2,
+      },
+    ],
+  });
+  assert.ok(
+    db.getTraceDetail(evictedDupId),
+    'oldest redirect entry beyond MAX_BURST_CACHE should be evicted',
+  );
+
+  // After TTL (> 10s), recentDupId also expires from collapsedTraceRedirects
+  db.ingest({
+    traces: [
+      {
+        traceId: recentDupId,
+        runId: 'run-redir-cap',
+        project: 'redir-app',
+        name: 'follow-up-after-ttl',
+        status: 'ok',
+        startedAt: 25_000,
+        durationMs: 2,
+      },
+    ],
+  });
+  assert.ok(db.getTraceDetail(recentDupId));
+});

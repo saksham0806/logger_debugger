@@ -367,14 +367,15 @@ function rowToEvent(row: DbRow): EventRecord {
 function trimBurstMap<K, V extends { lastTs: number }>(
   map: Map<K, V>,
   nowTs: number,
+  ttlMs = BURST_WINDOW_MS * 2,
 ): void {
-  if (map.size <= MAX_BURST_CACHE) return;
+  if (map.size < MAX_BURST_CACHE) return;
   for (const [key, val] of map) {
-    if (nowTs - val.lastTs > BURST_WINDOW_MS * 2) {
+    if (nowTs - val.lastTs > ttlMs) {
       map.delete(key);
     }
   }
-  while (map.size > MAX_BURST_CACHE) {
+  while (map.size >= MAX_BURST_CACHE) {
     const oldest = map.keys().next();
     if (oldest.done) break;
     map.delete(oldest.value);
@@ -404,7 +405,10 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
   let closed = false;
   const traceBursts = new Map<string, TraceBurstEntry>();
   const eventBursts = new Map<string, EventBurstEntry>();
-  const collapsedTraceRedirects = new Map<string, { primaryId: string; ts: number }>();
+  const collapsedTraceRedirects = new Map<
+    string,
+    { primaryId: string; lastTs: number }
+  >();
 
   const stmtSelectRun = db.prepare('SELECT * FROM runs WHERE id = ?');
   const stmtUpsertRun = db.prepare(`
@@ -566,10 +570,21 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     db.prepare(`DELETE FROM traces WHERE trace_id IN (${ph})`).run(...traceIds);
   }
 
+  function recordCollapsedRedirect(
+    dupId: string,
+    primaryId: string,
+    ts: number,
+  ): void {
+    if (!collapsedTraceRedirects.has(dupId)) {
+      trimBurstMap(collapsedTraceRedirects, ts, BURST_WINDOW_MS * 5);
+    }
+    collapsedTraceRedirects.set(dupId, { primaryId, lastTs: ts });
+  }
+
   function resolveRedirectedTraceId(traceId: string, ts: number): string | null {
     const redir = collapsedTraceRedirects.get(traceId);
     if (!redir) return null;
-    if (ts - redir.ts > BURST_WINDOW_MS * 5) {
+    if (ts - redir.lastTs > BURST_WINDOW_MS * 5) {
       collapsedTraceRedirects.delete(traceId);
       return null;
     }
@@ -810,12 +825,12 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     if (entry.extraIds.length > 0) {
       deleteTracesAndChildren(entry.extraIds);
       for (const dupId of entry.extraIds) {
-        collapsedTraceRedirects.set(dupId, { primaryId: entry.primaryId, ts });
+        recordCollapsedRedirect(dupId, entry.primaryId, ts);
       }
       entry.extraIds = [];
     }
     stmtUpdateTraceBurst.run(entry.count, entry.primaryId);
-    collapsedTraceRedirects.set(traceId, { primaryId: entry.primaryId, ts });
+    recordCollapsedRedirect(traceId, entry.primaryId, ts);
     return entry.primaryId;
   }
 
@@ -1501,6 +1516,19 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     return pageCount * pageSize;
   }
 
+  function getActiveDbSizeBytes(): number {
+    const pageCount = Number(
+      (db.prepare('PRAGMA page_count').get() as DbRow).page_count ?? 0,
+    );
+    const freelistCount = Number(
+      (db.prepare('PRAGMA freelist_count').get() as DbRow).freelist_count ?? 0,
+    );
+    const pageSize = Number(
+      (db.prepare('PRAGMA page_size').get() as DbRow).page_size ?? 4096,
+    );
+    return Math.max(0, pageCount - freelistCount) * pageSize;
+  }
+
   function pruneRetention(
     maxAgeDays?: number,
     maxDbBytes?: number,
@@ -1520,6 +1548,7 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     const cutoffMs = Date.now() - days * MS_PER_DAY;
     let deletedTraces = 0;
     let deletedEvents = 0;
+    let deletedSpans = 0;
 
     runInTransaction(() => {
       const evDel = db
@@ -1527,9 +1556,12 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
         .run(cutoffMs);
       deletedEvents += Number(evDel.changes);
 
-      db.prepare(
-        `DELETE FROM spans WHERE started_at < ? OR trace_id IN (SELECT trace_id FROM traces WHERE started_at < ?)`,
-      ).run(cutoffMs, cutoffMs);
+      const spDel = db
+        .prepare(
+          `DELETE FROM spans WHERE started_at < ? OR trace_id IN (SELECT trace_id FROM traces WHERE started_at < ?)`,
+        )
+        .run(cutoffMs, cutoffMs);
+      deletedSpans += Number(spDel.changes);
 
       const trDel = db
         .prepare('DELETE FROM traces WHERE started_at < ?')
@@ -1544,64 +1576,88 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
       ).run(cutoffMs);
     });
 
-    if (deletedTraces > 0 || deletedEvents > 0) {
+    if (deletedTraces > 0 || deletedEvents > 0 || deletedSpans > 0) {
       clearBurstCaches();
+      if (getCurrentDbSizeBytes() > maxBytes) {
+        db.exec('VACUUM;');
+      }
     }
 
+    const deleteOldestCompletedRunOrOrphan = (): boolean => {
+      const oldestCompleted = db
+        .prepare(
+          'SELECT id FROM runs WHERE ended_at IS NOT NULL ORDER BY ended_at ASC, started_at ASC LIMIT 1',
+        )
+        .get() as DbRow | undefined;
+
+      if (oldestCompleted) {
+        const rid = String(oldestCompleted.id);
+        const evDel = db
+          .prepare('DELETE FROM events WHERE run_id = ?')
+          .run(rid);
+        deletedEvents += Number(evDel.changes);
+        db.prepare('DELETE FROM spans WHERE run_id = ?').run(rid);
+        const trDel = db
+          .prepare('DELETE FROM traces WHERE run_id = ?')
+          .run(rid);
+        deletedTraces += Number(trDel.changes);
+        db.prepare('DELETE FROM runs WHERE id = ?').run(rid);
+        return true;
+      }
+
+      const orphanTrace = db
+        .prepare(
+          'SELECT trace_id FROM traces WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = traces.run_id) ORDER BY started_at ASC LIMIT 1',
+        )
+        .get() as DbRow | undefined;
+
+      if (orphanTrace) {
+        const tid = String(orphanTrace.trace_id);
+        const evDel = db
+          .prepare('DELETE FROM events WHERE trace_id = ?')
+          .run(tid);
+        deletedEvents += Number(evDel.changes);
+        db.prepare('DELETE FROM spans WHERE trace_id = ?').run(tid);
+        const trDel = db
+          .prepare('DELETE FROM traces WHERE trace_id = ?')
+          .run(tid);
+        deletedTraces += Number(trDel.changes);
+        return true;
+      }
+
+      return false;
+    };
+
+    let vacuumedFreelist = false;
     let currentSize = getCurrentDbSizeBytes();
     while (currentSize > maxBytes) {
-      let deletedInPass = false;
-
-      runInTransaction(() => {
-        const oldestCompleted = db
-          .prepare(
-            'SELECT id FROM runs WHERE ended_at IS NOT NULL ORDER BY ended_at ASC, started_at ASC LIMIT 1',
-          )
-          .get() as DbRow | undefined;
-
-        if (oldestCompleted) {
-          const rid = String(oldestCompleted.id);
-          const evDel = db
-            .prepare('DELETE FROM events WHERE run_id = ?')
-            .run(rid);
-          deletedEvents += Number(evDel.changes);
-          db.prepare('DELETE FROM spans WHERE run_id = ?').run(rid);
-          const trDel = db
-            .prepare('DELETE FROM traces WHERE run_id = ?')
-            .run(rid);
-          deletedTraces += Number(trDel.changes);
-          db.prepare('DELETE FROM runs WHERE id = ?').run(rid);
-          deletedInPass = true;
-          return;
+      if (getActiveDbSizeBytes() <= maxBytes) {
+        if (vacuumedFreelist) {
+          break;
         }
+        vacuumedFreelist = true;
+        db.exec('VACUUM;');
+        currentSize = getCurrentDbSizeBytes();
+        continue;
+      }
 
-        const orphanTrace = db
-          .prepare(
-            'SELECT trace_id FROM traces WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = traces.run_id) ORDER BY started_at ASC LIMIT 1',
-          )
-          .get() as DbRow | undefined;
-
-        if (orphanTrace) {
-          const tid = String(orphanTrace.trace_id);
-          const evDel = db
-            .prepare('DELETE FROM events WHERE trace_id = ?')
-            .run(tid);
-          deletedEvents += Number(evDel.changes);
-          db.prepare('DELETE FROM spans WHERE trace_id = ?').run(tid);
-          const trDel = db
-            .prepare('DELETE FROM traces WHERE trace_id = ?')
-            .run(tid);
-          deletedTraces += Number(trDel.changes);
-          deletedInPass = true;
+      let deletedInBatch = false;
+      runInTransaction(() => {
+        while (getActiveDbSizeBytes() > maxBytes) {
+          if (!deleteOldestCompletedRunOrOrphan()) {
+            break;
+          }
+          deletedInBatch = true;
         }
       });
 
-      if (!deletedInPass) {
+      if (!deletedInBatch) {
         break;
       }
 
       clearBurstCaches();
       db.exec('VACUUM;');
+      vacuumedFreelist = true;
       currentSize = getCurrentDbSizeBytes();
     }
 
