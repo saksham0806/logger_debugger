@@ -18,7 +18,7 @@ const VALID_LEVELS = new Set<EventLevel>(['debug', 'info', 'warn', 'error']);
 export type ParsedCliArgs =
   | { command: 'help' }
   | { command: 'version' }
-  | { command: 'start'; port?: number; host?: string; bg: boolean }
+  | { command: 'start'; port?: number; bg: boolean }
   | { command: 'stop'; port?: number }
   | { command: 'status'; port?: number }
   | {
@@ -152,7 +152,6 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   switch (first) {
     case 'start': {
       let port: number | undefined;
-      let host: string | undefined;
       let bg = false;
 
       for (let i = 0; i < rest.length; i++) {
@@ -162,10 +161,6 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         } else if (matchesFlag(arg, '--port') || arg === '-p') {
           const parsed = readFlagValue(rest, i, '--port');
           port = parsePortValue(parsed.value);
-          i = parsed.nextIndex;
-        } else if (matchesFlag(arg, '--host')) {
-          const parsed = readFlagValue(rest, i, '--host');
-          host = parsed.value;
           i = parsed.nextIndex;
         } else if (arg === '--help' || arg === '-h') {
           return { command: 'help' };
@@ -177,7 +172,6 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       return {
         command: 'start',
         ...(port !== undefined ? { port } : {}),
-        ...(host !== undefined ? { host } : {}),
         bg,
       };
     }
@@ -515,6 +509,14 @@ function isLocalUrl(rawUrl: string): boolean {
   }
 }
 
+function resolveDefaultPort(): number {
+  const envPort = process.env.LDBG_PORT?.trim();
+  if (envPort) {
+    return parsePortValue(envPort);
+  }
+  return DEFAULT_PORT;
+}
+
 function resolveCollectorTarget(portOverride?: number): {
   url: string;
   port: number;
@@ -537,7 +539,7 @@ function resolveCollectorTarget(portOverride?: number): {
   const envUrl = process.env.LDBG_URL?.trim();
   if (envUrl) {
     const cleanUrl = envUrl.replace(/\/+$/, '');
-    let port = DEFAULT_PORT;
+    let port = resolveDefaultPort();
     try {
       const parsed = new URL(cleanUrl);
       if (parsed.port) port = Number(parsed.port);
@@ -562,9 +564,10 @@ function resolveCollectorTarget(portOverride?: number): {
     };
   }
 
+  const defaultPort = resolveDefaultPort();
   return {
-    url: `http://${DEFAULT_HOST}:${DEFAULT_PORT}`,
-    port: DEFAULT_PORT,
+    url: `http://${DEFAULT_HOST}:${defaultPort}`,
+    port: defaultPort,
     pid: alivePid,
     isLocal: true,
   };
@@ -640,7 +643,6 @@ function sleep(ms: number): Promise<void> {
 
 async function startForegroundServer(opts: {
   port?: number;
-  host?: string;
 }): Promise<void> {
   const { ldbgHome, dbPath, pidFile, stateFile } = getRuntimePaths();
   fs.mkdirSync(ldbgHome, { recursive: true });
@@ -661,8 +663,8 @@ async function startForegroundServer(opts: {
   try {
     server = await startServer({
       db,
-      port: opts.port ?? DEFAULT_PORT,
-      host: opts.host ?? DEFAULT_HOST,
+      port: opts.port ?? resolveDefaultPort(),
+      host: DEFAULT_HOST,
       webDistDir: resolveWebDistDir(),
     });
   } catch (err) {
@@ -708,20 +710,18 @@ async function startForegroundServer(opts: {
 
 async function startBackgroundDaemon(opts: {
   port?: number;
-  host?: string;
 }): Promise<{ pid: number; url: string }> {
   const { ldbgHome, pidFile, stateFile, logFile } = getRuntimePaths();
   fs.mkdirSync(ldbgHome, { recursive: true });
 
-  const host = opts.host ?? DEFAULT_HOST;
-  const requestedPort = opts.port ?? DEFAULT_PORT;
+  const requestedPort = opts.port ?? resolveDefaultPort();
 
   const existingPid = readPidFile(pidFile);
   if (existingPid !== null) {
     if (isProcessAlive(existingPid)) {
       const state = readStateFile(stateFile);
       const existingUrl =
-        state?.url ?? `http://${host}:${state?.port ?? requestedPort}`;
+        state?.url ?? `http://${DEFAULT_HOST}:${state?.port ?? requestedPort}`;
       const health = await fetchHealth(existingUrl, 500);
       if (health) {
         return { pid: existingPid, url: existingUrl };
@@ -740,7 +740,6 @@ async function startBackgroundDaemon(opts: {
     'start',
     '--port',
     String(requestedPort),
-    ...(opts.host ? ['--host', opts.host] : []),
   ];
 
   const logFd = fs.openSync(logFile, 'a');
@@ -787,7 +786,7 @@ async function startBackgroundDaemon(opts: {
       const pidOnDisk = readPidFile(pidFile);
       const candidateUrl =
         requestedPort > 0
-          ? `http://${host.includes(':') ? `[${host}]` : host}:${requestedPort}`
+          ? `http://${DEFAULT_HOST}:${requestedPort}`
           : state?.pid === childPid
             ? state.url
             : null;
@@ -1098,7 +1097,12 @@ function printHelp(): void {
       `  ldbg clear [--project NAME | --all]\n\n` +
       `Options:\n` +
       `  -h, --help       Show help\n` +
-      `  -v, --version    Show version\n`,
+      `  -v, --version    Show version\n\n` +
+      `Environment:\n` +
+      `  LDBG_PORT        Collector port (default: 4319)\n` +
+      `  LDBG_HOME        Data directory (default: ~/.local/share/ldbg)\n` +
+      `  LDBG_DB_PATH     SQLite database file path\n` +
+      `  LDBG_URL         Collector base URL override\n`,
   );
 }
 
@@ -1120,7 +1124,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (parsed.bg) {
         const started = await startBackgroundDaemon({
           port: parsed.port,
-          host: parsed.host,
         });
         process.stdout.write(
           `ldbg collector running at ${started.url} (pid ${started.pid})\n`,
@@ -1128,7 +1131,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       } else {
         await startForegroundServer({
           port: parsed.port,
-          host: parsed.host,
         });
       }
       return 0;

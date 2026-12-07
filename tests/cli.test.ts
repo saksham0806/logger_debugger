@@ -140,6 +140,8 @@ test('parseCliArgs parses all subcommands and flags cleanly', () => {
   assert.deepEqual(parseCliArgs([]), { command: 'help' });
 
   assert.throws(() => parseCliArgs(['start', '--port', 'abc']), /port/i);
+  assert.throws(() => parseCliArgs(['start', '--host', '0.0.0.0']), /unknown option for start/i);
+  assert.throws(() => parseCliArgs(['start', '--host=0.0.0.0']), /unknown option for start/i);
   assert.throws(() => parseCliArgs(['tail', '--level', 'verbose']), /level/i);
   assert.throws(() => parseCliArgs(['clear']), /clear/i);
   assert.throws(() => parseCliArgs(['clear', '--all', '--project', 'x']), /cannot be combined/i);
@@ -358,4 +360,51 @@ test('ldbg run autostarts collector when not running and tail --follow streams n
   await new Promise<void>((resolve) => {
     tailProc.once('close', () => resolve());
   });
+});
+
+test('LDBG_PORT env var controls default port for start, status, and stop', async (t) => {
+  const ldbgHome = makeTempDir(t, 'ldbg-cli-envport-');
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    LDBG_HOME: ldbgHome,
+    LDBG_PORT: String(port),
+  };
+  delete env.LDBG_DB_PATH;
+  delete env.LDBG_URL;
+
+  const pidFile = path.join(ldbgHome, 'ldbg.pid');
+  t.after(async () => {
+    await runCli(['stop'], env);
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already exited
+        }
+      }
+    }
+  });
+
+  // Invalid LDBG_PORT is rejected cleanly
+  const badRes = await runCli(['status'], { ...env, LDBG_PORT: 'not-a-port' });
+  assert.notEqual(badRes.code, 0);
+  assert.match(badRes.stderr, /invalid port/i);
+
+  // start --bg without --port uses LDBG_PORT and binds strictly to 127.0.0.1
+  const startRes = await runCli(['start', '--bg'], env);
+  assert.equal(startRes.code, 0, `start failed: ${startRes.stderr}`);
+  assert.ok(startRes.stdout.includes(baseUrl), startRes.stdout);
+
+  // status without collector.json fallback (test against fresh env with LDBG_PORT only)
+  const statusRes = await runCli(['status'], env);
+  assert.equal(statusRes.code, 0, `status failed: ${statusRes.stderr}`);
+  assert.ok(statusRes.stdout.includes(baseUrl), statusRes.stdout);
+
+  const stopRes = await runCli(['stop'], env);
+  assert.equal(stopRes.code, 0, `stop failed: ${stopRes.stderr}`);
+  assert.equal(fs.existsSync(pidFile), false);
 });
