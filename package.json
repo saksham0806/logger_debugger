@@ -8,7 +8,7 @@
     "ldbg": "./dist/src/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc --noEmit -p web/tsconfig.json && vite build --config web/vite.config.ts",
     "build:core": "tsc",
     "test": "node --no-warnings --import tsx --test tests/*.test.ts"
   },
