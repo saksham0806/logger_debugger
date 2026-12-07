@@ -1,0 +1,26 @@
+{
+  "name": "ldbg",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-only personal debugger assistant for correlated traces, ML/RAG payloads, and CLI wrapping",
+  "type": "module",
+  "bin": {
+    "ldbg": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "build:core": "tsc",
+    "test": "node --no-warnings --import tsx --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
