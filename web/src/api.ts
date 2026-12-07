@@ -288,24 +288,55 @@ export function buildTraceDebugSummary(
   const focusSpan = selectedSpan ?? failingSpans[0] ?? spans[0] ?? null;
 
   lines.push('', '#### Span Tree');
-  const spanMap = new Map(spans.map((s) => [s.spanId, s]));
-  const getDepth = (s: SpanRecord): number => {
-    let depth = 0;
-    let cur: string | null | undefined = s.parentSpanId;
-    const seen = new Set<string>([s.spanId]);
-    while (cur && spanMap.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      depth += 1;
-      cur = spanMap.get(cur)!.parentSpanId;
-    }
-    return depth;
-  };
+  interface SpanTreeNode {
+    span: SpanRecord;
+    children: SpanTreeNode[];
+  }
+  const nodeMap = new Map<string, SpanTreeNode>();
   for (const s of spans) {
+    nodeMap.set(s.spanId, { span: s, children: [] });
+  }
+  const roots: SpanTreeNode[] = [];
+  for (const s of spans) {
+    const node = nodeMap.get(s.spanId)!;
+    const parentId = s.parentSpanId;
+    if (parentId && parentId !== s.spanId && nodeMap.has(parentId)) {
+      nodeMap.get(parentId)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  roots.sort((a, b) => a.span.startedAt - b.span.startedAt);
+  for (const node of nodeMap.values()) {
+    if (node.children.length > 1) {
+      node.children.sort((a, b) => a.span.startedAt - b.span.startedAt);
+    }
+  }
+
+  const visited = new Set<string>();
+  const walk = (node: SpanTreeNode, depth: number): void => {
+    const s = node.span;
+    if (visited.has(s.spanId)) return;
+    visited.add(s.spanId);
     const loc = formatSourceLocation(s.sourceFile, s.sourceLine);
-    const indent = '  '.repeat(getDepth(s));
+    const indent = '  '.repeat(depth);
     lines.push(
       `${indent}- [${s.kind}] \`${s.name}\` ${statusLabel(s.status)} (${formatDuration(s.durationMs)})${loc ? ` — \`${loc}\`` : ''}`,
     );
+    for (const child of node.children) {
+      walk(child, depth + 1);
+    }
+  };
+  for (const root of roots) {
+    walk(root, 0);
+  }
+  if (visited.size < spans.length) {
+    const remaining = [...nodeMap.values()]
+      .filter((n) => !visited.has(n.span.spanId))
+      .sort((a, b) => a.span.startedAt - b.span.startedAt);
+    for (const node of remaining) {
+      walk(node, 0);
+    }
   }
 
   if (focusSpan) {

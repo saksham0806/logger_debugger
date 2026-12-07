@@ -56,7 +56,24 @@ _SECRET_KEY_CORE_RE = re.compile(
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _TOKEN_METRIC_WORDS = frozenset(
-    {"count", "counts", "limit", "limits", "usage", "rate", "budget", "length", "speed"}
+    {
+        "count",
+        "counts",
+        "limit",
+        "limits",
+        "usage",
+        "rate",
+        "budget",
+        "length",
+        "speed",
+        "prompt",
+        "completion",
+        "max",
+        "input",
+        "output",
+        "total",
+        "cached",
+    }
 )
 
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
@@ -100,12 +117,22 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _safe_str(val: Any) -> str:
+    try:
+        return str(val)
+    except Exception:
+        return f"<{type(val).__name__}>"
+
+
 def _is_sensitive_key(key: str) -> bool:
     if _SECRET_KEY_CORE_RE.search(key):
         return True
     normalized = _CAMEL_SPLIT_RE.sub(r"\1_\2", key).lower()
     words = [w for w in _NON_ALNUM_RE.split(normalized) if w]
-    if "token" in words and not (set(words) & _TOKEN_METRIC_WORDS):
+    word_set = set(words)
+    if ("token" in word_set or "tokens" in word_set) and not (
+        word_set & _TOKEN_METRIC_WORDS
+    ):
         return True
     return False
 
@@ -323,7 +350,7 @@ def _format_exception_dict(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": type(exc).__name__,
-        "message": _sanitize_string(str(exc), max_string_chars),
+        "message": _sanitize_string(_safe_str(exc), max_string_chars),
     }
     if exc.__traceback__ is not None:
         try:
@@ -387,8 +414,12 @@ def sanitize_value(
 
             if isinstance(val, Mapping):
                 out: dict[str, Any] = {}
-                for k, v in val.items():
-                    key = str(k)
+                try:
+                    items = list(val.items())
+                except Exception:
+                    return "[Unserializable]"
+                for k, v in items:
+                    key = _safe_str(k)
                     out[key] = (
                         "[REDACTED]"
                         if _is_sensitive_key(key)
@@ -687,54 +718,72 @@ class _LdbgClient:
         capture_logging: bool = False,
     ) -> None:
         with self._lock:
-            if self._worker is not None:
-                self._worker.close(timeout=0.2)
-
-            base_url = _resolve_url(url)
-            ingest_url = f"{base_url}/v1/ingest"
-
-            env_project = os.environ.get("LDBG_PROJECT", "").strip() or None
-            explicit_project = (
-                project.strip() if project and project.strip() else env_project
-            )
-            cwd = os.getcwd()
-            resolved_project, root_dir, git_branch, git_commit, git_dirty = (
-                _detect_project_context(cwd, explicit_project)
+            self._configure_locked(
+                project=project,
+                url=url,
+                capture_exceptions=capture_exceptions,
+                capture_logging=capture_logging,
             )
 
-            env_run_id = os.environ.get("LDBG_RUN_ID", "").strip()
-            run_id = env_run_id if env_run_id else str(uuid.uuid4())
+    def _configure_locked(
+        self,
+        project: str | None = None,
+        url: str | None = None,
+        capture_exceptions: bool = True,
+        capture_logging: bool = False,
+    ) -> None:
+        if self._worker is not None:
+            self._worker.close(timeout=0.2)
 
-            self._run_id = run_id
-            self._project = resolved_project
-            self._capture_exceptions = capture_exceptions
-            self._capture_logging = capture_logging
-            self._worker = _TransportWorker(ingest_url)
-            self._initialized = True
+        base_url = _resolve_url(url)
+        ingest_url = f"{base_url}/v1/ingest"
 
-            self._worker.enqueue(
-                "run",
-                {
-                    "id": run_id,
-                    "project": resolved_project,
-                    "rootDir": root_dir,
-                    "gitBranch": git_branch,
-                    "gitCommit": git_commit,
-                    "gitDirty": git_dirty,
-                    "runtime": "python",
-                    "startedAt": _now_ms(),
-                },
-            )
+        env_project = os.environ.get("LDBG_PROJECT", "").strip() or None
+        explicit_project = (
+            project.strip() if project and project.strip() else env_project
+        )
+        cwd = os.getcwd()
+        resolved_project, root_dir, git_branch, git_commit, git_dirty = (
+            _detect_project_context(cwd, explicit_project)
+        )
 
-            self._sync_hooks_locked()
+        env_run_id = os.environ.get("LDBG_RUN_ID", "").strip()
+        run_id = env_run_id if env_run_id else str(uuid.uuid4())
 
-            if not self._atexit_registered:
-                atexit.register(flush)
-                self._atexit_registered = True
+        self._run_id = run_id
+        self._project = resolved_project
+        self._capture_exceptions = capture_exceptions
+        self._capture_logging = capture_logging
+        self._worker = _TransportWorker(ingest_url)
+
+        self._worker.enqueue(
+            "run",
+            {
+                "id": run_id,
+                "project": resolved_project,
+                "rootDir": root_dir,
+                "gitBranch": git_branch,
+                "gitCommit": git_commit,
+                "gitDirty": git_dirty,
+                "runtime": "python",
+                "startedAt": _now_ms(),
+            },
+        )
+
+        self._sync_hooks_locked()
+
+        if not self._atexit_registered:
+            atexit.register(flush)
+            self._atexit_registered = True
+
+        self._initialized = True
 
     def ensure_initialized(self) -> None:
-        if not self._initialized:
-            self.configure()
+        if self._initialized:
+            return
+        with self._lock:
+            if not self._initialized:
+                self._configure_locked()
 
     def _sync_hooks_locked(self) -> None:
         if self._capture_exceptions and not self._excepthook_installed:
@@ -807,7 +856,7 @@ class _LdbgClient:
             "project": self._project,
             "level": _normalize_level(level),
             "source": source,
-            "message": _sanitize_string(str(message)),
+            "message": _sanitize_string(_safe_str(message)),
             "createdAt": _now_ms(),
         }
         if source_file is not None:
@@ -858,8 +907,8 @@ class StepHandle:
             self.parent_span_id = None
 
         self.span_id = _new_span_id()
-        self._name = str(name)
-        self._kind = str(kind)
+        self._name = _safe_str(name)
+        self._kind = _safe_str(kind)
         self._input = sanitize_value(input_val) if input_val is not None else None
         self._output: Any = None
         self._has_output = False
@@ -884,7 +933,7 @@ class StepHandle:
     def set_meta(self, data: Mapping[str, Any] | dict[str, Any]) -> None:
         if not isinstance(data, Mapping):
             return
-        sanitized = sanitize_value(dict(data))
+        sanitized = sanitize_value(data)
         if isinstance(sanitized, dict):
             if self._meta is None:
                 self._meta = sanitized
@@ -925,11 +974,15 @@ class StepHandle:
             if exc is not None:
                 span["error"] = sanitize_value(exc)
             _client.emit_span(span)
+        except Exception:
+            pass
         finally:
-            if self._span_token is not None:
-                _span_var.reset(self._span_token)
-            if self._trace_token is not None:
-                _trace_var.reset(self._trace_token)
+            try:
+                if self._span_token is not None:
+                    _span_var.reset(self._span_token)
+            finally:
+                if self._trace_token is not None:
+                    _trace_var.reset(self._trace_token)
 
 
 class _StepContext:
@@ -966,12 +1019,19 @@ class _StepContext:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
         stack = self._active_stack.get()
         tokens = self._stack_tokens.get()
-        if stack:
-            handle = stack[-1]
-            handle.finish(exc_val)
-        if tokens:
-            self._active_stack.reset(tokens[-1])
-            self._stack_tokens.set(tokens[:-1])
+        try:
+            if stack:
+                handle = stack[-1]
+                try:
+                    handle.finish(exc_val)
+                except Exception:
+                    pass
+        finally:
+            if tokens:
+                try:
+                    self._active_stack.reset(tokens[-1])
+                finally:
+                    self._stack_tokens.set(tokens[:-1])
         return False
 
     async def __aenter__(self) -> StepHandle:
@@ -993,6 +1053,46 @@ class _StepContext:
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                handle: StepHandle | None = None
+                try:
+                    handle = StepHandle(
+                        name=self._name,
+                        kind=self._kind,
+                        input_val=self._input_val,
+                        source_file=src_file,
+                        source_line=src_line,
+                    ).activate()
+                except Exception:
+                    handle = None
+
+                try:
+                    result = await fn(*args, **kwargs)
+                except BaseException as exc:
+                    if handle is not None:
+                        try:
+                            handle.finish(exc)
+                        except Exception:
+                            pass
+                    raise
+
+                if handle is not None:
+                    try:
+                        if result is not None and not handle._has_output:
+                            handle.set_output(result)
+                    except Exception:
+                        pass
+                    try:
+                        handle.finish()
+                    except Exception:
+                        pass
+                return result
+
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            handle: StepHandle | None = None
+            try:
                 handle = StepHandle(
                     name=self._name,
                     kind=self._kind,
@@ -1000,36 +1100,30 @@ class _StepContext:
                     source_file=src_file,
                     source_line=src_line,
                 ).activate()
-                try:
-                    result = await fn(*args, **kwargs)
-                    if result is not None and not handle._has_output:
-                        handle.set_output(result)
-                    handle.finish()
-                    return result
-                except BaseException as exc:
-                    handle.finish(exc)
-                    raise
+            except Exception:
+                handle = None
 
-            return async_wrapper
-
-        @functools.wraps(fn)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            handle = StepHandle(
-                name=self._name,
-                kind=self._kind,
-                input_val=self._input_val,
-                source_file=src_file,
-                source_line=src_line,
-            ).activate()
             try:
                 result = fn(*args, **kwargs)
-                if result is not None and not handle._has_output:
-                    handle.set_output(result)
-                handle.finish()
-                return result
             except BaseException as exc:
-                handle.finish(exc)
+                if handle is not None:
+                    try:
+                        handle.finish(exc)
+                    except Exception:
+                        pass
                 raise
+
+            if handle is not None:
+                try:
+                    if result is not None and not handle._has_output:
+                        handle.set_output(result)
+                except Exception:
+                    pass
+                try:
+                    handle.finish()
+                except Exception:
+                    pass
+            return result
 
         return sync_wrapper
 
@@ -1067,7 +1161,7 @@ def log(msg: Any, level: str = "info", **data: Any) -> None:
     _client.emit_event(
         level=level,
         source="sdk",
-        message=str(msg),
+        message=_safe_str(msg),
         source_file=src_file,
         source_line=src_line,
         data=data if data else None,
@@ -1081,15 +1175,16 @@ def error(err_or_msg: BaseException | str, **data: Any) -> None:
         src_file, src_line = _traceback_location(err_or_msg)
         if src_file is None:
             src_file, src_line = _caller_location(2)
+        err_text = _safe_str(err_or_msg)
         msg = (
-            f"{type(err_or_msg).__name__}: {err_or_msg}"
-            if str(err_or_msg)
+            f"{type(err_or_msg).__name__}: {err_text}"
+            if err_text
             else type(err_or_msg).__name__
         )
         payload["error"] = err_or_msg
     else:
         src_file, src_line = _caller_location(2)
-        msg = str(err_or_msg)
+        msg = _safe_str(err_or_msg)
 
     _client.emit_event(
         level="error",
@@ -1181,7 +1276,19 @@ def asgi_middleware(app: Callable[..., Any]) -> Callable[..., Any]:
 
         try:
             result = await app(scope, receive, send_wrapper)
-            meta: dict[str, Any] = {"method": method, "path": path}
+        except BaseException as exc:
+            try:
+                meta = {"method": method, "path": path}
+                if status_code is not None:
+                    meta["statusCode"] = status_code
+                handle.set_meta(meta)
+                handle.finish(exc)
+            except Exception:
+                pass
+            raise
+
+        try:
+            meta = {"method": method, "path": path}
             if status_code is not None:
                 meta["statusCode"] = status_code
             handle.set_meta(meta)
@@ -1189,13 +1296,8 @@ def asgi_middleware(app: Callable[..., Any]) -> Callable[..., Any]:
                 handle.finish(RuntimeError(f"HTTP {status_code}"))
             else:
                 handle.finish()
-            return result
-        except BaseException as exc:
-            meta = {"method": method, "path": path}
-            if status_code is not None:
-                meta["statusCode"] = status_code
-            handle.set_meta(meta)
-            handle.finish(exc)
-            raise
+        except Exception:
+            pass
+        return result
 
     return middleware

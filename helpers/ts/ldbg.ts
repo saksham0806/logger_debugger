@@ -22,6 +22,7 @@ export interface InitOptions {
   captureFetch?: boolean;
   captureErrors?: boolean;
   captureConsole?: boolean;
+  captureConsoleErrors?: boolean;
   propagateOrigins?: string[];
 }
 
@@ -165,6 +166,12 @@ interface WindowLike {
   ) => void;
 }
 
+interface DocumentLike {
+  visibilityState?: string;
+  addEventListener?: (type: string, listener: (ev: unknown) => void) => void;
+  removeEventListener?: (type: string, listener: (ev: unknown) => void) => void;
+}
+
 interface PatchedFunction {
   __ldbgPatched?: boolean;
 }
@@ -180,6 +187,7 @@ const DEFAULT_PORT = '4319';
 const MAX_QUEUE_SIZE = 1000;
 const BATCH_MAX_ITEMS = 20;
 const BATCH_WINDOW_MS = 100;
+const KEEPALIVE_MAX_BYTES = 60_000;
 const HTTP_TIMEOUT_MS = 400;
 const ERROR_PREVIEW_BYTES = 4096;
 const ERROR_BODY_TIMEOUT_MS = 250;
@@ -239,6 +247,38 @@ function getWindow(): WindowLike | undefined {
     return w as WindowLike;
   }
   return undefined;
+}
+
+function getDocument(): DocumentLike | undefined {
+  const d = getGlobalObject().document;
+  if (d && typeof d === 'object') {
+    return d as DocumentLike;
+  }
+  return undefined;
+}
+
+const cachedTextEncoder =
+  typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(text: string): number {
+  if (cachedTextEncoder) {
+    return cachedTextEncoder.encode(text).byteLength;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 function getNodeProcess(): NodeProcessLike | undefined {
@@ -576,45 +616,61 @@ export function sanitizeValue(value: unknown): unknown {
         const limit = Math.min(val.length, MAX_ARRAY_ITEMS);
         const out: unknown[] = [];
         for (let i = 0; i < limit; i++) {
-          out.push(walk(val[i], depth + 1));
+          try {
+            out.push(walk(val[i], depth + 1));
+          } catch {
+            out.push('[Unserializable]');
+          }
         }
         return capSequence(out, val.length, MAX_ARRAY_ITEMS);
       }
 
       if (val instanceof Error) {
-        const errOut: Record<string, unknown> = {
-          name: val.name,
-          message: sanitizeString(val.message),
-        };
-        if (val.stack) {
-          errOut.stack = sanitizeString(val.stack);
+        try {
+          const errOut: Record<string, unknown> = {
+            name: safeToString(val.name),
+            message: sanitizeString(safeToString(val.message)),
+          };
+          if (val.stack) {
+            errOut.stack = sanitizeString(safeToString(val.stack));
+          }
+          if ('cause' in val && val.cause !== undefined) {
+            errOut.cause = walk(val.cause, depth + 1);
+          }
+          return errOut;
+        } catch {
+          return '[Unserializable]';
         }
-        if ('cause' in val && val.cause !== undefined) {
-          errOut.cause = walk(val.cause, depth + 1);
-        }
-        return errOut;
       }
 
       if (val instanceof Set) {
         const out: unknown[] = [];
         let i = 0;
-        for (const item of val) {
-          if (i >= MAX_ARRAY_ITEMS) break;
-          out.push(walk(item, depth + 1));
-          i++;
+        try {
+          for (const item of val) {
+            if (i >= MAX_ARRAY_ITEMS) break;
+            out.push(walk(item, depth + 1));
+            i++;
+          }
+        } catch {
+          return '[Unserializable]';
         }
         return capSequence(out, val.size, MAX_ARRAY_ITEMS);
       }
 
       if (val instanceof Map) {
         const out: Record<string, unknown> = {};
-        for (const [k, v] of val.entries()) {
-          const key = String(k);
-          setSafeProp(
-            out,
-            key,
-            isSensitiveKey(key) ? '[REDACTED]' : walk(v, depth + 1),
-          );
+        try {
+          for (const [k, v] of val.entries()) {
+            const key = safeToString(k);
+            setSafeProp(
+              out,
+              key,
+              isSensitiveKey(key) ? '[REDACTED]' : walk(v, depth + 1),
+            );
+          }
+        } catch {
+          return '[Unserializable]';
         }
         return out;
       }
@@ -999,6 +1055,28 @@ async function readErrorBodyPreview(res: Response): Promise<string | undefined> 
   }
 }
 
+interface IngestBatchPayload {
+  run?: RunRecord;
+  spans?: SpanRecord[];
+  events?: EventRecord[];
+}
+
+function buildIngestPayload(items: QueueItem[]): IngestBatchPayload {
+  const payload: IngestBatchPayload = {};
+  for (const item of items) {
+    if (item.kind === 'run') {
+      payload.run = item.record;
+    } else if (item.kind === 'span') {
+      payload.spans ??= [];
+      payload.spans.push(item.record);
+    } else {
+      payload.events ??= [];
+      payload.events.push(item.record);
+    }
+  }
+  return payload;
+}
+
 class LdbgClient {
   initialized = false;
   resetEpoch = 0;
@@ -1031,6 +1109,10 @@ class LdbgClient {
     | null
     | undefined = undefined;
   private hasOrigOnUnhandledRejection = false;
+  private unloadWindow: WindowLike | null = null;
+  private unloadDocument: DocumentLike | null = null;
+  private pagehideListener: (() => void) | null = null;
+  private visibilityChangeListener: (() => void) | null = null;
 
   configure(opts?: InitOptions): void {
     this.clearTimer();
@@ -1059,7 +1141,8 @@ class LdbgClient {
     this.propagateOrigins = normalizeOrigins(opts?.propagateOrigins);
     this.captureFetchEnabled = opts?.captureFetch ?? browser;
     this.captureErrorsEnabled = opts?.captureErrors ?? browser;
-    this.captureConsoleEnabled = opts?.captureConsole ?? browser;
+    this.captureConsoleEnabled =
+      opts?.captureConsole ?? opts?.captureConsoleErrors ?? browser;
     this.initialized = true;
 
     this.syncHooks();
@@ -1221,23 +1304,7 @@ class LdbgClient {
     const rawFetch = this.getRawFetch();
     if (!rawFetch) return;
 
-    const payload: {
-      run?: RunRecord;
-      spans?: SpanRecord[];
-      events?: EventRecord[];
-    } = {};
-
-    for (const item of items) {
-      if (item.kind === 'run') {
-        payload.run = item.record;
-      } else if (item.kind === 'span') {
-        payload.spans ??= [];
-        payload.spans.push(item.record);
-      } else {
-        payload.events ??= [];
-        payload.events.push(item.record);
-      }
-    }
+    const payload = buildIngestPayload(items);
 
     let body: string;
     try {
@@ -1250,6 +1317,73 @@ class LdbgClient {
       await safeFetchWithTimeout(rawFetch, ingestUrl, body, HTTP_TIMEOUT_MS);
     } catch {
       // Silent drop when collector is offline or times out.
+    }
+  }
+
+  private flushKeepalive(): void {
+    if (!this.initialized || this.queue.length === 0) return;
+    this.clearTimer();
+    const rawFetch = this.getRawFetch();
+    if (!rawFetch) return;
+
+    const items = this.queue.splice(0);
+    const ingestUrl = this.ingestUrl;
+    const chunks: QueueItem[][] = [];
+    let currentChunk: QueueItem[] = [];
+    let currentBytes = 32;
+    let currentHasRun = false;
+
+    for (const item of items) {
+      let recordJson: string;
+      try {
+        recordJson = JSON.stringify(item.record);
+      } catch {
+        continue;
+      }
+      const itemBytes = utf8ByteLength(recordJson) + 1;
+      const conflictsRun = item.kind === 'run' && currentHasRun;
+      if (
+        currentChunk.length > 0 &&
+        (conflictsRun || currentBytes + itemBytes > KEEPALIVE_MAX_BYTES)
+      ) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentBytes = 32;
+        currentHasRun = false;
+      }
+      currentChunk.push(item);
+      currentBytes += itemBytes;
+      if (item.kind === 'run') {
+        currentHasRun = true;
+      }
+    }
+    if (currentChunk.length > 0) {
+      chunks.push(currentChunk);
+    }
+
+    for (const chunk of chunks) {
+      let body: string;
+      try {
+        body = JSON.stringify(buildIngestPayload(chunk));
+      } catch {
+        continue;
+      }
+      try {
+        const reqPromise = Promise.resolve(
+          rawFetch(ingestUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            keepalive: true,
+          }),
+        ).then(
+          () => undefined,
+          () => undefined,
+        );
+        this.trackDrain(reqPromise);
+      } catch {
+        // Ignore synchronous transport failures on page unload.
+      }
     }
   }
 
@@ -1271,12 +1405,90 @@ class LdbgClient {
     } else {
       this.restoreWindowErrorHooks();
     }
+
+    if (isBrowserEnvironment()) {
+      this.installUnloadHooks();
+    } else {
+      this.restoreUnloadHooks();
+    }
   }
 
   private restoreHooks(): void {
     this.restoreFetchHook();
     this.restoreConsoleHook();
     this.restoreWindowErrorHooks();
+    this.restoreUnloadHooks();
+  }
+
+  private installUnloadHooks(): void {
+    const win = getWindow();
+    const doc = getDocument();
+
+    if (this.unloadWindow && this.unloadWindow !== win && this.pagehideListener) {
+      if (typeof this.unloadWindow.removeEventListener === 'function') {
+        this.unloadWindow.removeEventListener('pagehide', this.pagehideListener);
+      }
+      this.pagehideListener = null;
+      this.unloadWindow = null;
+    }
+
+    if (
+      this.unloadDocument &&
+      this.unloadDocument !== doc &&
+      this.visibilityChangeListener
+    ) {
+      if (typeof this.unloadDocument.removeEventListener === 'function') {
+        this.unloadDocument.removeEventListener(
+          'visibilitychange',
+          this.visibilityChangeListener,
+        );
+      }
+      this.visibilityChangeListener = null;
+      this.unloadDocument = null;
+    }
+
+    if (win && typeof win.addEventListener === 'function' && !this.pagehideListener) {
+      const onPageHide = (): void => {
+        this.flushKeepalive();
+      };
+      this.pagehideListener = onPageHide;
+      this.unloadWindow = win;
+      win.addEventListener('pagehide', onPageHide);
+    }
+
+    if (
+      doc &&
+      typeof doc.addEventListener === 'function' &&
+      !this.visibilityChangeListener
+    ) {
+      const onVisibilityChange = (): void => {
+        if (getDocument()?.visibilityState === 'hidden') {
+          this.flushKeepalive();
+        }
+      };
+      this.visibilityChangeListener = onVisibilityChange;
+      this.unloadDocument = doc;
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+    }
+  }
+
+  private restoreUnloadHooks(): void {
+    const win = this.unloadWindow ?? getWindow();
+    if (win && this.pagehideListener && typeof win.removeEventListener === 'function') {
+      win.removeEventListener('pagehide', this.pagehideListener);
+    }
+    const doc = this.unloadDocument ?? getDocument();
+    if (
+      doc &&
+      this.visibilityChangeListener &&
+      typeof doc.removeEventListener === 'function'
+    ) {
+      doc.removeEventListener('visibilitychange', this.visibilityChangeListener);
+    }
+    this.unloadWindow = null;
+    this.unloadDocument = null;
+    this.pagehideListener = null;
+    this.visibilityChangeListener = null;
   }
 
   private installFetchHook(): void {
@@ -1796,16 +2008,24 @@ export function step<T>(
   const spanId = newSpanId();
   const kind: SpanKind = opts?.kind ?? 'fn';
 
-  let inputVal =
-    opts?.input !== undefined ? sanitizeValue(opts.input) : undefined;
+  let inputVal: unknown;
+  try {
+    inputVal = opts?.input !== undefined ? sanitizeValue(opts.input) : undefined;
+  } catch {
+    inputVal = '[Unserializable]';
+  }
   let outputVal: unknown;
   let hasOutput = false;
   let metaVal: Record<string, unknown> | undefined;
 
   if (opts?.meta !== undefined) {
-    const sanitized = sanitizeValue(opts.meta);
-    if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
-      metaVal = sanitized as Record<string, unknown>;
+    try {
+      const sanitized = sanitizeValue(opts.meta);
+      if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
+        metaVal = sanitized as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore unserializable meta.
     }
   }
 
@@ -1814,16 +2034,29 @@ export function step<T>(
     spanId,
     parentSpanId,
     setInput(val: unknown): void {
-      inputVal = sanitizeValue(val);
+      try {
+        inputVal = sanitizeValue(val);
+      } catch {
+        inputVal = '[Unserializable]';
+      }
     },
     setOutput(val: unknown): void {
-      outputVal = sanitizeValue(val);
-      hasOutput = true;
+      try {
+        outputVal = sanitizeValue(val);
+        hasOutput = true;
+      } catch {
+        outputVal = '[Unserializable]';
+        hasOutput = true;
+      }
     },
     setMeta(data: Record<string, unknown>): void {
-      const sanitized = sanitizeValue(data);
-      if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
-        metaVal = metaVal ? { ...metaVal, ...sanitized } : (sanitized as Record<string, unknown>);
+      try {
+        const sanitized = sanitizeValue(data);
+        if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
+          metaVal = metaVal ? { ...metaVal, ...sanitized } : (sanitized as Record<string, unknown>);
+        }
+      } catch {
+        // Ignore unserializable meta.
       }
     },
   };
@@ -1835,26 +2068,49 @@ export function step<T>(
   const finishSpan = (status: SpanStatus, err?: unknown): void => {
     if (emitted) return;
     emitted = true;
-    const durationMs = Math.max(0, Math.round(monotonicNowMs() - startMono));
-    const span: SpanRecord = {
-      spanId,
-      traceId,
-      parentSpanId,
-      runId: client.runId,
-      project: client.project,
-      kind,
-      name: sanitizeString(String(name)),
-      status,
-      startedAt,
-      durationMs,
-    };
-    if (loc.sourceFile) span.sourceFile = loc.sourceFile;
-    if (loc.sourceLine) span.sourceLine = loc.sourceLine;
-    if (inputVal !== undefined) span.input = inputVal;
-    if (hasOutput) span.output = outputVal;
-    if (metaVal !== undefined) span.meta = metaVal;
-    if (err !== undefined) span.error = sanitizeValue(err);
-    client.emitSpan(span);
+    try {
+      const durationMs = Math.max(0, Math.round(monotonicNowMs() - startMono));
+      const span: SpanRecord = {
+        spanId,
+        traceId,
+        parentSpanId,
+        runId: client.runId,
+        project: client.project,
+        kind,
+        name: sanitizeString(safeToString(name)),
+        status,
+        startedAt,
+        durationMs,
+      };
+      if (loc.sourceFile) span.sourceFile = loc.sourceFile;
+      if (loc.sourceLine) span.sourceLine = loc.sourceLine;
+      if (inputVal !== undefined) span.input = inputVal;
+      if (hasOutput) span.output = outputVal;
+      if (metaVal !== undefined) span.meta = metaVal;
+      if (err !== undefined) {
+        try {
+          span.error = sanitizeValue(err);
+        } catch {
+          span.error = safeToString(err);
+        }
+      }
+      client.emitSpan(span);
+    } catch {
+      // Never propagate telemetry errors to caller.
+    }
+  };
+
+  const recordOutputAndFinish = (val: unknown): void => {
+    try {
+      if (!hasOutput && val !== undefined) {
+        outputVal = sanitizeValue(val);
+        hasOutput = true;
+      }
+    } catch {
+      outputVal = '[Unserializable]';
+      hasOutput = true;
+    }
+    finishSpan('ok');
   };
 
   return runInContext({ traceId, spanId }, () => {
@@ -1869,11 +2125,7 @@ export function step<T>(
     if (isPromiseLike(result)) {
       return Promise.resolve(result).then(
         (resolved) => {
-          if (!hasOutput && resolved !== undefined) {
-            outputVal = sanitizeValue(resolved);
-            hasOutput = true;
-          }
-          finishSpan('ok');
+          recordOutputAndFinish(resolved);
           return resolved;
         },
         (err) => {
@@ -1883,11 +2135,7 @@ export function step<T>(
       ) as unknown as T;
     }
 
-    if (!hasOutput && result !== undefined) {
-      outputVal = sanitizeValue(result);
-      hasOutput = true;
-    }
-    finishSpan('ok');
+    recordOutputAndFinish(result);
     return result;
   });
 }

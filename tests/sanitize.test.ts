@@ -72,3 +72,63 @@ test('handles circular refs, NaN, Infinity, BigInt, and depth > 8 safely', () =>
   assert.equal(out.a.big, '42');
   assert.ok(JSON.stringify(out).includes('[MaxDepth]'));
 });
+
+test('preserves LLM token-usage metrics while redacting real token secrets and guarding __proto__', () => {
+  const protoInput = Object.defineProperty(
+    {
+      prompt_tokens: 120,
+      completion_tokens: 45,
+      max_tokens: 2048,
+      tokenCount: 165,
+      input_tokens: 100,
+      output_tokens: 45,
+      total_tokens: 165,
+      cached_tokens: 20,
+      auth_token: 'secret-auth',
+      accessToken: 'secret-access',
+      api_token: 'secret-api',
+      token: 'secret-raw',
+    },
+    '__proto__',
+    { value: { polluted: true }, enumerable: true },
+  );
+
+  const out = sanitizeValue(protoInput) as Record<string, unknown>;
+  assert.equal(out.prompt_tokens, 120);
+  assert.equal(out.completion_tokens, 45);
+  assert.equal(out.max_tokens, 2048);
+  assert.equal(out.tokenCount, 165);
+  assert.equal(out.input_tokens, 100);
+  assert.equal(out.output_tokens, 45);
+  assert.equal(out.total_tokens, 165);
+  assert.equal(out.cached_tokens, 20);
+  assert.equal(out.auth_token, '[REDACTED]');
+  assert.equal(out.accessToken, '[REDACTED]');
+  assert.equal(out.api_token, '[REDACTED]');
+  assert.equal(out.token, '[REDACTED]');
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+test('does not double-truncate pre-capped helper strings and 51-item arrays', () => {
+  const preTruncated = `${'x'.repeat(262_144)} [truncated 500 chars]`;
+  assert.equal(sanitizeValue(preTruncated), preTruncated);
+
+  const preTruncatedWithBearer = `Bearer secret-jwt-val ${'x'.repeat(262_144 - 22)} [truncated 500 chars]`;
+  const redactedOut = sanitizeValue(preTruncatedWithBearer) as string;
+  assert.ok(!redactedOut.includes('secret-jwt-val'));
+  assert.ok(redactedOut.startsWith('Bearer [REDACTED] '));
+  assert.match(redactedOut, / \[truncated 500 chars\]$/);
+
+  const preCappedArray = [
+    ...Array.from({ length: 50 }, (_, i) => `item-${i}`),
+    '... (+25 more)',
+  ];
+  const arrOut = sanitizeValue(preCappedArray) as unknown[];
+  assert.equal(arrOut.length, 51);
+  assert.equal(arrOut[50], '... (+25 more)');
+
+  const raw51Array = Array.from({ length: 51 }, (_, i) => `item-${i}`);
+  const rawArrOut = sanitizeValue(raw51Array) as unknown[];
+  assert.equal(rawArrOut.length, 51);
+  assert.equal(rawArrOut[50], '... (+1 more)');
+});

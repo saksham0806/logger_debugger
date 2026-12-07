@@ -1043,3 +1043,358 @@ test('collapsedTraceRedirects evicts expired and oldest entries beyond MAX_BURST
   });
   assert.ok(db.getTraceDetail(recentDupId));
 });
+
+test('db.ingest preserves LLM token metrics and pre-capped helper strings/arrays end-to-end', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+
+  const preTruncated = `${'z'.repeat(262_144)} [truncated 42 chars]`;
+  const preCappedArr = [
+    ...Array.from({ length: 50 }, (_, i) => `chunk-${i}`),
+    '... (+18 more)',
+  ];
+  const traceId = 'e'.repeat(32);
+
+  db.ingest({
+    run: {
+      id: 'run-llm-metrics',
+      project: 'llm-proj',
+      runtime: 'python',
+      startedAt: 1000,
+    },
+    spans: [
+      {
+        spanId: '1'.repeat(16),
+        traceId,
+        parentSpanId: null,
+        runId: 'run-llm-metrics',
+        project: 'llm-proj',
+        kind: 'llm',
+        name: 'generate',
+        status: 'ok',
+        startedAt: 1000,
+        durationMs: 50,
+        input: { prompt: preTruncated, chunks: preCappedArr },
+        meta: {
+          prompt_tokens: 120,
+          completion_tokens: 35,
+          max_tokens: 512,
+          tokenCount: 155,
+          auth_token: 'secret-auth',
+          accessToken: 'secret-access',
+          api_token: 'secret-api',
+        },
+      },
+    ],
+  });
+
+  const detail = db.getTraceDetail(traceId);
+  assert.ok(detail);
+  const span = detail.spans[0];
+  assert.equal(span.meta?.prompt_tokens, 120);
+  assert.equal(span.meta?.completion_tokens, 35);
+  assert.equal(span.meta?.max_tokens, 512);
+  assert.equal(span.meta?.tokenCount, 155);
+  assert.equal(span.meta?.auth_token, '[REDACTED]');
+  assert.equal(span.meta?.accessToken, '[REDACTED]');
+  assert.equal(span.meta?.api_token, '[REDACTED]');
+  assert.equal((span.input as Record<string, unknown>).prompt, preTruncated);
+  assert.deepEqual((span.input as Record<string, unknown>).chunks, preCappedArr);
+});
+
+test('clearData({ runId }) and pruneRetention handle cross-process traces, spans, and events without orphans or stale rollups', (t) => {
+  const dbPath = makeTempDbPath(t);
+  const db = openDatabase(dbPath);
+  t.after(() => db.close());
+
+  const now = Date.now();
+  const sharedTraceOwnedByBrowser = '1'.repeat(32);
+  const sharedTraceOwnedByFrontend = '2'.repeat(32);
+  const backendOwnTrace = '3'.repeat(32);
+  const oldTrace = '4'.repeat(32);
+
+  // 1. Completed browser run owns trace 1; unended dev-server backend run participates on trace 1 and has its own trace 3.
+  db.ingest({
+    run: {
+      id: 'run-browser-done',
+      project: 'cross-proj',
+      runtime: 'browser',
+      startedAt: now - 5000,
+      endedAt: now - 4000,
+      exitCode: 0,
+    },
+    traces: [
+      {
+        traceId: sharedTraceOwnedByBrowser,
+        runId: 'run-browser-done',
+        project: 'cross-proj',
+        name: 'POST /ask',
+        status: 'ok',
+        startedAt: now - 5000,
+        durationMs: 100,
+      },
+    ],
+    spans: [
+      {
+        spanId: 'a'.repeat(16),
+        traceId: sharedTraceOwnedByBrowser,
+        parentSpanId: null,
+        runId: 'run-browser-done',
+        project: 'cross-proj',
+        kind: 'browser',
+        name: 'POST /ask',
+        status: 'ok',
+        startedAt: now - 5000,
+        durationMs: 100,
+      },
+    ],
+  });
+
+  db.ingest({
+    run: {
+      id: 'run-backend-live',
+      project: 'cross-proj',
+      runtime: 'python',
+      startedAt: now - 6000,
+    },
+    spans: [
+      {
+        spanId: 'b'.repeat(16),
+        traceId: sharedTraceOwnedByBrowser,
+        parentSpanId: 'a'.repeat(16),
+        runId: 'run-backend-live',
+        project: 'cross-proj',
+        kind: 'http',
+        name: 'backend-child',
+        status: 'ok',
+        startedAt: now - 4990,
+        durationMs: 40,
+      },
+      {
+        spanId: 'c'.repeat(16),
+        traceId: backendOwnTrace,
+        parentSpanId: null,
+        runId: 'run-backend-live',
+        project: 'cross-proj',
+        kind: 'fn',
+        name: 'server-heartbeat',
+        status: 'ok',
+        startedAt: now - 3000,
+        durationMs: 10,
+      },
+    ],
+    events: [
+      {
+        runId: 'run-backend-live',
+        traceId: sharedTraceOwnedByBrowser,
+        spanId: 'b'.repeat(16),
+        project: 'cross-proj',
+        level: 'info',
+        source: 'sdk',
+        message: 'backend participating event',
+        createdAt: now - 4980,
+      },
+      {
+        runId: 'run-backend-live',
+        traceId: backendOwnTrace,
+        project: 'cross-proj',
+        level: 'info',
+        source: 'sdk',
+        message: 'backend own event',
+        createdAt: now - 2990,
+      },
+    ],
+  });
+
+  // 2. Unended frontend run owns trace 2; completed worker run adds an error child span on trace 2.
+  db.ingest({
+    run: {
+      id: 'run-frontend-live',
+      project: 'cross-proj',
+      runtime: 'browser',
+      startedAt: now - 4000,
+    },
+    spans: [
+      {
+        spanId: 'd'.repeat(16),
+        traceId: sharedTraceOwnedByFrontend,
+        parentSpanId: null,
+        runId: 'run-frontend-live',
+        project: 'cross-proj',
+        kind: 'browser',
+        name: 'GET /items',
+        status: 'ok',
+        startedAt: now - 4000,
+        durationMs: 80,
+      },
+    ],
+  });
+  db.ingest({
+    run: {
+      id: 'run-worker-done',
+      project: 'cross-proj',
+      runtime: 'python',
+      startedAt: now - 3950,
+      endedAt: now - 3800,
+      exitCode: 1,
+    },
+    spans: [
+      {
+        spanId: 'e'.repeat(16),
+        traceId: sharedTraceOwnedByFrontend,
+        parentSpanId: 'd'.repeat(16),
+        runId: 'run-worker-done',
+        project: 'cross-proj',
+        kind: 'fn',
+        name: 'worker-fail',
+        status: 'error',
+        startedAt: now - 3940,
+        durationMs: 20,
+        error: { message: 'worker boom' },
+      },
+    ],
+  });
+
+  const beforeWorkerClear = db.getTraceDetail(sharedTraceOwnedByFrontend);
+  assert.ok(beforeWorkerClear);
+  assert.equal(beforeWorkerClear.trace.spanCount, 2);
+  assert.equal(beforeWorkerClear.trace.errorCount, 1);
+  assert.equal(beforeWorkerClear.trace.status, 'error');
+
+  // Clear completed worker run -> parent trace 2 must re-roll up cleanly to 1 span, 0 errors, ok
+  db.clearData({ runId: 'run-worker-done' });
+  const afterWorkerClear = db.getTraceDetail(sharedTraceOwnedByFrontend);
+  assert.ok(afterWorkerClear);
+  assert.equal(afterWorkerClear.spans.length, 1);
+  assert.equal(afterWorkerClear.trace.spanCount, 1);
+  assert.equal(afterWorkerClear.trace.errorCount, 0);
+  assert.equal(afterWorkerClear.trace.status, 'ok');
+
+  // Clear completed browser run -> participating child span/event from live backend on trace 1 must not be orphaned
+  db.clearData({ runId: 'run-browser-done' });
+  assert.equal(db.getTraceDetail(sharedTraceOwnedByBrowser), null);
+  assert.equal(
+    db.queryEvents({ project: 'cross-proj', q: 'backend participating event' }).length,
+    0,
+  );
+  // Backend's own trace & event remain untouched
+  assert.ok(db.getTraceDetail(backendOwnTrace));
+  assert.equal(
+    db.queryEvents({ project: 'cross-proj', q: 'backend own event' }).length,
+    1,
+  );
+
+  // 3. Age pruning deletes events whose created_at >= cutoffMs when attached to an expired trace
+  const oldTs = now - 10 * 86_400_000;
+  db.ingest({
+    run: {
+      id: 'run-old',
+      project: 'cross-proj',
+      runtime: 'node',
+      startedAt: oldTs,
+      endedAt: oldTs + 1000,
+      exitCode: 0,
+    },
+    traces: [
+      {
+        traceId: oldTrace,
+        runId: 'run-old',
+        project: 'cross-proj',
+        name: 'old-trace',
+        status: 'ok',
+        startedAt: oldTs,
+        durationMs: 50,
+      },
+    ],
+    events: [
+      {
+        runId: 'run-backend-live',
+        traceId: oldTrace,
+        project: 'cross-proj',
+        level: 'info',
+        source: 'sdk',
+        message: 'recent event on expired trace',
+        createdAt: now - 100, // newer than cutoff!
+      },
+    ],
+  });
+
+  const agePrune = db.pruneRetention(7, 500 * 1024 * 1024);
+  assert.equal(agePrune.deletedTraces, 1);
+  assert.equal(agePrune.deletedEvents, 1);
+  assert.equal(
+    db.queryEvents({ project: 'cross-proj', q: 'recent event on expired trace' }).length,
+    0,
+  );
+
+  // 4. Size pruning via deleteOldestCompletedRunOrOrphan also cleans participating spans/events & re-rolls up parent trace
+  const bigPad = 'p'.repeat(40_000);
+  const crossPruneTrace = '5'.repeat(32);
+  db.ingest({
+    run: {
+      id: 'run-old-completed-owner',
+      project: 'cross-proj',
+      runtime: 'browser',
+      startedAt: now - 20_000,
+      endedAt: now - 19_000,
+      exitCode: 0,
+    },
+    spans: [
+      {
+        spanId: 'f'.repeat(16),
+        traceId: crossPruneTrace,
+        parentSpanId: null,
+        runId: 'run-old-completed-owner',
+        project: 'cross-proj',
+        kind: 'browser',
+        name: `owner-span-${bigPad}`,
+        status: 'ok',
+        startedAt: now - 20_000,
+        durationMs: 50,
+      },
+    ],
+  });
+  db.ingest({
+    spans: [
+      {
+        spanId: '0'.repeat(16),
+        traceId: crossPruneTrace,
+        parentSpanId: 'f'.repeat(16),
+        runId: 'run-backend-live',
+        project: 'cross-proj',
+        kind: 'http',
+        name: 'live-child-on-pruned-owner',
+        status: 'ok',
+        startedAt: now - 19_990,
+        durationMs: 20,
+      },
+    ],
+    events: [
+      {
+        runId: 'run-backend-live',
+        traceId: crossPruneTrace,
+        spanId: '0'.repeat(16),
+        project: 'cross-proj',
+        level: 'info',
+        source: 'sdk',
+        message: 'live event on pruned owner trace',
+        createdAt: now - 19_980,
+      },
+    ],
+  });
+
+  db.close();
+  const sizeBefore = fs.statSync(dbPath).size;
+  const db2 = openDatabase(dbPath);
+  t.after(() => db2.close());
+
+  const pruned = db2.pruneRetention(7, Math.floor(sizeBefore * 0.5));
+  assert.ok(pruned.deletedTraces >= 1);
+  assert.equal(db2.getTraceDetail(crossPruneTrace), null);
+  assert.equal(
+    db2.queryEvents({ project: 'cross-proj', q: 'live event on pruned owner trace' }).length,
+    0,
+  );
+  // Check health counts have zero orphan spans
+  assert.equal(db2.getHealth().counts.spans, 2);
+});

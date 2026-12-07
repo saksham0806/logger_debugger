@@ -9,6 +9,9 @@ import type { EventLevel, EventRecord, EventSource, RunRecord } from './types.js
 
 const DEFAULT_IDLE_FLUSH_MS = 150;
 const HTTP_TIMEOUT_MS = 500;
+const MAX_QUEUED_EVENTS = 5000;
+const MAX_BATCH_EVENTS = 100;
+const MAX_BATCH_BYTES = 1024 * 1024;
 
 // Strips CSI (\x1b[... / \x9b...), OSC (\x1b]...BEL|ST), and single-char/charset ESC codes.
 // eslint-disable-next-line no-control-regex
@@ -496,8 +499,18 @@ export async function runWrappedProcess(
       drainPromise = (async () => {
         try {
           while (queuedEvents.length > 0) {
-            const batch = queuedEvents;
-            queuedEvents = [];
+            let count = 0;
+            let approxBytes = 16;
+            while (count < queuedEvents.length && count < MAX_BATCH_EVENTS) {
+              const itemBytes =
+                Buffer.byteLength(JSON.stringify(queuedEvents[count])) + 1;
+              if (count > 0 && approxBytes + itemBytes > MAX_BATCH_BYTES) {
+                break;
+              }
+              approxBytes += itemBytes;
+              count += 1;
+            }
+            const batch = queuedEvents.splice(0, count);
             await safePostJson(`${baseUrl}/v1/ingest`, { events: batch });
           }
         } finally {
@@ -513,7 +526,16 @@ export async function runWrappedProcess(
     project: ctx.project,
     rootDir: ctx.rootDir,
     onEvents: (events) => {
-      queuedEvents.push(...events);
+      if (events.length === 0) return;
+      if (events.length >= MAX_QUEUED_EVENTS) {
+        queuedEvents = events.slice(-MAX_QUEUED_EVENTS);
+      } else {
+        const overflow = queuedEvents.length + events.length - MAX_QUEUED_EVENTS;
+        if (overflow > 0) {
+          queuedEvents.splice(0, overflow);
+        }
+        queuedEvents.push(...events);
+      }
       void drainEvents();
     },
   });

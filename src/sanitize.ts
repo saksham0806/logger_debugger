@@ -18,10 +18,64 @@ const DEFAULT_MAX_DEPTH = 8;
 const VECTOR_SUMMARIZE_THRESHOLD = 32;
 const VECTOR_SAMPLE_LEN = 6;
 
-const SECRET_KEY_RE =
-  /authorization|cookie|set-cookie|api[_-]?key|apikey|secret|token|password|credential/i;
+const SECRET_KEY_CORE_RE =
+  /authorization|cookie|set[-_]?cookie|api[-_]?key|apikey|secret|password|credential/i;
+const CAMEL_SPLIT_RE = /([a-z0-9])([A-Z])/g;
+const NON_ALNUM_RE = /[^a-z0-9]+/g;
+const TOKEN_SAFE_CONTEXT_WORDS = new Set([
+  'count',
+  'counts',
+  'limit',
+  'limits',
+  'usage',
+  'rate',
+  'budget',
+  'length',
+  'speed',
+  'prompt',
+  'completion',
+  'max',
+  'input',
+  'output',
+  'total',
+  'cached',
+]);
+const TRUNCATED_SUFFIX_RE = / \[truncated \d+ chars\]$/;
+const ARRAY_OVERFLOW_RE = /^\.\.\. \(\+\d+ more\)$/;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
+
+function isSensitiveKey(key: string): boolean {
+  if (SECRET_KEY_CORE_RE.test(key)) {
+    return true;
+  }
+  const normalized = key.replace(CAMEL_SPLIT_RE, '$1_$2').toLowerCase();
+  const words = normalized.split(NON_ALNUM_RE).filter(Boolean);
+  if (
+    (words.includes('token') || words.includes('tokens')) &&
+    !words.some((w) => TOKEN_SAFE_CONTEXT_WORDS.has(w))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function setSafeProp(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    return;
+  }
+  target[key] = value;
+}
 
 /**
  * Redacts known secret token patterns (Bearer tokens, sk-* keys) from free text.
@@ -33,6 +87,17 @@ export function redactText(text: string): string {
 }
 
 function sanitizeString(text: string, maxStringChars: number): string {
+  const suffixMatch = TRUNCATED_SUFFIX_RE.exec(text);
+  if (suffixMatch && suffixMatch.index <= maxStringChars) {
+    const redactedPrefix = redactText(text.slice(0, suffixMatch.index));
+    if (redactedPrefix.length <= maxStringChars) {
+      return `${redactedPrefix}${suffixMatch[0]}`;
+    }
+    const omittedMatch = /(\d+)/.exec(suffixMatch[0]);
+    const origOmitted = omittedMatch ? Number(omittedMatch[1]) : 0;
+    const extra = redactedPrefix.length - maxStringChars;
+    return `${redactedPrefix.slice(0, maxStringChars)} [truncated ${origOmitted + extra} chars]`;
+  }
   const redacted = redactText(text);
   if (redacted.length <= maxStringChars) {
     return redacted;
@@ -183,10 +248,22 @@ export function sanitizeValue(
         if (isNumericVector(val)) {
           return summarizeNumericSequence(val);
         }
-        const limit = Math.min(val.length, maxArrayItems);
+        const last = val[val.length - 1];
+        const hasOverflowMarker =
+          maxArrayItems === DEFAULT_MAX_ARRAY_ITEMS &&
+          val.length === maxArrayItems + 1 &&
+          typeof last === 'string' &&
+          ARRAY_OVERFLOW_RE.test(last);
+        const limit = hasOverflowMarker
+          ? maxArrayItems
+          : Math.min(val.length, maxArrayItems);
         const out: unknown[] = [];
         for (let i = 0; i < limit; i++) {
           out.push(walk(val[i], depth + 1));
+        }
+        if (hasOverflowMarker) {
+          out.push(last);
+          return out;
         }
         return capSequence(out, val.length, maxArrayItems);
       }
@@ -220,16 +297,22 @@ export function sanitizeValue(
         const out: Record<string, unknown> = {};
         for (const [k, v] of val.entries()) {
           const key = String(k);
-          out[key] = SECRET_KEY_RE.test(key)
-            ? '[REDACTED]'
-            : walk(v, depth + 1);
+          setSafeProp(
+            out,
+            key,
+            isSensitiveKey(key) ? '[REDACTED]' : walk(v, depth + 1),
+          );
         }
         return out;
       }
 
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(val)) {
-        out[k] = SECRET_KEY_RE.test(k) ? '[REDACTED]' : walk(v, depth + 1);
+        setSafeProp(
+          out,
+          k,
+          isSensitiveKey(k) ? '[REDACTED]' : walk(v, depth + 1),
+        );
       }
       return out;
     } finally {

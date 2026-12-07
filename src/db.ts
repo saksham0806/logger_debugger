@@ -562,12 +562,27 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     };
   }
 
-  function deleteTracesAndChildren(traceIds: string[]): void {
-    if (traceIds.length === 0) return;
-    const ph = placeholders(traceIds.length);
-    db.prepare(`DELETE FROM events WHERE trace_id IN (${ph})`).run(...traceIds);
-    db.prepare(`DELETE FROM spans WHERE trace_id IN (${ph})`).run(...traceIds);
-    db.prepare(`DELETE FROM traces WHERE trace_id IN (${ph})`).run(...traceIds);
+  function deleteTracesAndChildren(traceIds: string[]): {
+    deletedTraces: number;
+    deletedEvents: number;
+  } {
+    if (traceIds.length === 0) return { deletedTraces: 0, deletedEvents: 0 };
+    let deletedTraces = 0;
+    let deletedEvents = 0;
+    for (let i = 0; i < traceIds.length; i += 500) {
+      const chunk = traceIds.slice(i, i + 500);
+      const ph = placeholders(chunk.length);
+      const evRes = db
+        .prepare(`DELETE FROM events WHERE trace_id IN (${ph})`)
+        .run(...chunk);
+      deletedEvents += Number(evRes.changes);
+      db.prepare(`DELETE FROM spans WHERE trace_id IN (${ph})`).run(...chunk);
+      const trRes = db
+        .prepare(`DELETE FROM traces WHERE trace_id IN (${ph})`)
+        .run(...chunk);
+      deletedTraces += Number(trRes.changes);
+    }
+    return { deletedTraces, deletedEvents };
   }
 
   function recordCollapsedRedirect(
@@ -610,6 +625,7 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     traceId: string,
     explicitInput?: TraceIngestInput,
     incomingGit?: GitMeta | null,
+    recompute = false,
   ): TraceRecord {
     const existing = stmtSelectTrace.get(traceId) as DbRow | undefined;
     const spans = stmtSelectTraceSpans.all(traceId) as DbRow[];
@@ -640,10 +656,12 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     const spanCount =
       spans.length > 0
         ? spans.length
-        : Math.max(
-            Number(existing?.span_count ?? 0),
-            explicitInput?.spanCount ?? 0,
-          );
+        : recompute
+          ? 0
+          : Math.max(
+              Number(existing?.span_count ?? 0),
+              explicitInput?.spanCount ?? 0,
+            );
 
     const spanErrorCount = spans.filter((s) => s.status === 'error').length;
     const anySpanError = spanErrorCount > 0;
@@ -654,7 +672,7 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
 
     let nextStatus: SpanStatus;
     if (
-      existingStatus === 'error' ||
+      (!recompute && existingStatus === 'error') ||
       explicitStatus === 'error' ||
       anySpanError
     ) {
@@ -669,6 +687,8 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
       } else {
         nextStatus = 'ok';
       }
+    } else if (recompute) {
+      nextStatus = explicitStatus ?? 'ok';
     } else {
       nextStatus = explicitStatus ?? existingStatus ?? 'running';
     }
@@ -676,11 +696,13 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     const errorCount =
       spans.length > 0
         ? spanErrorCount
-        : Math.max(
-            Number(existing?.error_count ?? 0),
-            explicitInput?.errorCount ?? 0,
-            nextStatus === 'error' ? 1 : 0,
-          );
+        : recompute
+          ? (nextStatus === 'error' ? 1 : 0)
+          : Math.max(
+              Number(existing?.error_count ?? 0),
+              explicitInput?.errorCount ?? 0,
+              nextStatus === 'error' ? 1 : 0,
+            );
 
     let startedAt = existing
       ? Number(existing.started_at)
@@ -693,7 +715,7 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     }
 
     let durationMs: number | null =
-      existing && existing.duration_ms != null
+      !recompute && existing && existing.duration_ms != null
         ? Number(existing.duration_ms)
         : null;
     if (explicitInput?.durationMs !== undefined && explicitInput.durationMs !== null) {
@@ -715,6 +737,8 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
         const spanDur = Math.max(0, maxEnd - startedAt);
         durationMs = durationMs === null ? spanDur : Math.max(durationMs, spanDur);
       }
+    } else if (recompute && existing && existing.duration_ms != null) {
+      durationMs = Number(existing.duration_ms);
     }
 
     const traceRunId = existing
@@ -1445,6 +1469,40 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     collapsedTraceRedirects.clear();
   }
 
+  function deleteRunAndCleanup(rid: string): {
+    deletedTraces: number;
+    deletedEvents: number;
+  } {
+    const ownedRows = db
+      .prepare('SELECT trace_id FROM traces WHERE run_id = ?')
+      .all(rid) as DbRow[];
+    const ownedTraceIds = ownedRows.map((row) => String(row.trace_id));
+
+    const affectedParentRows = db
+      .prepare(
+        'SELECT DISTINCT trace_id FROM spans WHERE run_id = ? AND trace_id NOT IN (SELECT trace_id FROM traces WHERE run_id = ?)',
+      )
+      .all(rid, rid) as DbRow[];
+
+    const traceDel = deleteTracesAndChildren(ownedTraceIds);
+    let deletedEvents = traceDel.deletedEvents;
+    const deletedTraces = traceDel.deletedTraces;
+
+    const evDel = db.prepare('DELETE FROM events WHERE run_id = ?').run(rid);
+    deletedEvents += Number(evDel.changes);
+    db.prepare('DELETE FROM spans WHERE run_id = ?').run(rid);
+    db.prepare('DELETE FROM runs WHERE id = ?').run(rid);
+
+    for (const row of affectedParentRows) {
+      const tid = String(row.trace_id);
+      if (stmtSelectTrace.get(tid)) {
+        rollupTraceRow(tid, undefined, undefined, true);
+      }
+    }
+
+    return { deletedTraces, deletedEvents };
+  }
+
   function clearData(target: {
     project?: string;
     runId?: string;
@@ -1466,23 +1524,7 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
       }
 
       if (target.runId) {
-        const affectedParentRows = db
-          .prepare(
-            'SELECT DISTINCT trace_id FROM spans WHERE run_id = ? AND trace_id NOT IN (SELECT trace_id FROM traces WHERE run_id = ?)',
-          )
-          .all(target.runId, target.runId) as DbRow[];
-
-        db.prepare('DELETE FROM events WHERE run_id = ?').run(target.runId);
-        db.prepare('DELETE FROM spans WHERE run_id = ?').run(target.runId);
-        db.prepare('DELETE FROM traces WHERE run_id = ?').run(target.runId);
-        db.prepare('DELETE FROM runs WHERE id = ?').run(target.runId);
-
-        for (const row of affectedParentRows) {
-          const tid = String(row.trace_id);
-          if (stmtSelectTrace.get(tid)) {
-            rollupTraceRow(tid);
-          }
-        }
+        deleteRunAndCleanup(target.runId);
         clearBurstCaches((_project, rid) => rid === target.runId);
         return;
       }
@@ -1551,9 +1593,17 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     let deletedSpans = 0;
 
     runInTransaction(() => {
+      const affectedParentRows = db
+        .prepare(
+          `SELECT DISTINCT trace_id FROM spans WHERE started_at < ? AND trace_id NOT IN (SELECT trace_id FROM traces WHERE started_at < ?)`,
+        )
+        .all(cutoffMs, cutoffMs) as DbRow[];
+
       const evDel = db
-        .prepare('DELETE FROM events WHERE created_at < ?')
-        .run(cutoffMs);
+        .prepare(
+          `DELETE FROM events WHERE created_at < ? OR trace_id IN (SELECT trace_id FROM traces WHERE started_at < ?)`,
+        )
+        .run(cutoffMs, cutoffMs);
       deletedEvents += Number(evDel.changes);
 
       const spDel = db
@@ -1567,6 +1617,13 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
         .prepare('DELETE FROM traces WHERE started_at < ?')
         .run(cutoffMs);
       deletedTraces += Number(trDel.changes);
+
+      for (const row of affectedParentRows) {
+        const tid = String(row.trace_id);
+        if (stmtSelectTrace.get(tid)) {
+          rollupTraceRow(tid, undefined, undefined, true);
+        }
+      }
 
       db.prepare(
         `DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?
@@ -1592,16 +1649,9 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
 
       if (oldestCompleted) {
         const rid = String(oldestCompleted.id);
-        const evDel = db
-          .prepare('DELETE FROM events WHERE run_id = ?')
-          .run(rid);
-        deletedEvents += Number(evDel.changes);
-        db.prepare('DELETE FROM spans WHERE run_id = ?').run(rid);
-        const trDel = db
-          .prepare('DELETE FROM traces WHERE run_id = ?')
-          .run(rid);
-        deletedTraces += Number(trDel.changes);
-        db.prepare('DELETE FROM runs WHERE id = ?').run(rid);
+        const res = deleteRunAndCleanup(rid);
+        deletedEvents += res.deletedEvents;
+        deletedTraces += res.deletedTraces;
         return true;
       }
 
@@ -1613,15 +1663,9 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
 
       if (orphanTrace) {
         const tid = String(orphanTrace.trace_id);
-        const evDel = db
-          .prepare('DELETE FROM events WHERE trace_id = ?')
-          .run(tid);
-        deletedEvents += Number(evDel.changes);
-        db.prepare('DELETE FROM spans WHERE trace_id = ?').run(tid);
-        const trDel = db
-          .prepare('DELETE FROM traces WHERE trace_id = ?')
-          .run(tid);
-        deletedTraces += Number(trDel.changes);
+        const res = deleteTracesAndChildren([tid]);
+        deletedEvents += res.deletedEvents;
+        deletedTraces += res.deletedTraces;
         return true;
       }
 

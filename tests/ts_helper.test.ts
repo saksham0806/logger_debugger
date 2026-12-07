@@ -840,3 +840,209 @@ test('httpMiddleware records synchronous throws, deduplicates finish/close, and 
   await flush(200);
   reset();
 });
+
+test('browser captureConsoleErrors, pagehide/visibilitychange keepalive flush (<=60KB chunks), and reset cleanup', async (t) => {
+  const { db, srv } = await setupCollector(t);
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevDocument = g.document;
+  const realFetch = globalThis.fetch;
+  const origConsoleError = console.error;
+
+  const consoleCalls: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    consoleCalls.push(args);
+  };
+
+  const winListeners = new Map<string, Set<(ev?: unknown) => void>>();
+  const docListeners = new Map<string, Set<(ev?: unknown) => void>>();
+  const winShim = {
+    location: {
+      origin: 'http://localhost:5173',
+      href: 'http://localhost:5173/',
+    },
+    addEventListener(type: string, cb: (ev?: unknown) => void) {
+      let set = winListeners.get(type);
+      if (!set) {
+        set = new Set();
+        winListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev?: unknown) => void) {
+      winListeners.get(type)?.delete(cb);
+    },
+    dispatch(type: string) {
+      for (const cb of winListeners.get(type) ?? []) cb({ type });
+    },
+  };
+  const docShim: {
+    visibilityState: string;
+    addEventListener: (type: string, cb: (ev?: unknown) => void) => void;
+    removeEventListener: (type: string, cb: (ev?: unknown) => void) => void;
+    dispatch: (type: string) => void;
+  } = {
+    visibilityState: 'visible',
+    addEventListener(type: string, cb: (ev?: unknown) => void) {
+      let set = docListeners.get(type);
+      if (!set) {
+        set = new Set();
+        docListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev?: unknown) => void) {
+      docListeners.get(type)?.delete(cb);
+    },
+    dispatch(type: string) {
+      for (const cb of docListeners.get(type) ?? []) cb({ type });
+    },
+  };
+
+  const keepaliveBodies: number[] = [];
+  const wrappedFetch = async (
+    input: RequestInfo | URL,
+    fetchInit?: RequestInit,
+  ): Promise<Response> => {
+    if (fetchInit?.keepalive === true && typeof fetchInit.body === 'string') {
+      keepaliveBodies.push(Buffer.byteLength(fetchInit.body, 'utf8'));
+    }
+    return realFetch(input, fetchInit);
+  };
+
+  g.window = winShim;
+  g.document = docShim;
+  globalThis.fetch = wrappedFetch as typeof fetch;
+
+  t.after(() => {
+    reset();
+    console.error = origConsoleError;
+    globalThis.fetch = realFetch;
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+  });
+
+  // 1. captureConsoleErrors: false disables console capture in browser
+  init({
+    project: 'console-opt-test',
+    url: srv.url,
+    captureFetch: false,
+    captureErrors: false,
+    captureConsoleErrors: false,
+  });
+  console.error('ignored console error');
+  await flush(1000);
+  assert.equal(
+    db.queryEvents({ project: 'console-opt-test', source: 'browser_console' }).length,
+    0,
+  );
+  reset();
+
+  // 2. captureConsoleErrors: true captures console.error; pagehide drains >60KB queue in <=60_000 byte keepalive chunks
+  init({
+    project: 'keepalive-test',
+    url: srv.url,
+    captureFetch: false,
+    captureErrors: false,
+    captureConsoleErrors: true,
+  });
+
+  assert.equal(winListeners.get('pagehide')?.size, 1);
+  assert.equal(docListeners.get('visibilitychange')?.size, 1);
+
+  console.error('console via captureConsoleErrors');
+  const bigMsg = 'm'.repeat(25_000);
+  for (let i = 0; i < 4; i++) {
+    log(`chunk-${i}-${bigMsg}`);
+  }
+
+  // visibilityState='visible' must not trigger keepalive flush
+  docShim.visibilityState = 'visible';
+  docShim.dispatch('visibilitychange');
+  assert.equal(keepaliveBodies.length, 0);
+
+  // Trigger pagehide synchronously; queued >100KB payload must split into <= 60_000 byte keepalive chunks
+  winShim.dispatch('pagehide');
+  assert.ok(
+    keepaliveBodies.length >= 2,
+    `expected multiple keepalive chunks, got ${keepaliveBodies.length}`,
+  );
+  for (const byteLen of keepaliveBodies) {
+    assert.ok(byteLen <= 60_000, `keepalive chunk exceeded 60KB: ${byteLen}`);
+  }
+
+  await flush(1000);
+
+  const events = db.queryEvents({ project: 'keepalive-test' });
+  assert.ok(
+    events.some(
+      (e) =>
+        e.source === 'browser_console' &&
+        e.message.includes('console via captureConsoleErrors'),
+    ),
+  );
+  assert.equal(events.filter((e) => e.message.startsWith('chunk-')).length, 4);
+
+  // Also verify visibilityState='hidden' triggers keepalive flush
+  const beforeVisCount = keepaliveBodies.length;
+  log('visibility hidden event');
+  docShim.visibilityState = 'hidden';
+  docShim.dispatch('visibilitychange');
+  assert.equal(keepaliveBodies.length, beforeVisCount + 1);
+  await flush(1000);
+  assert.ok(
+    db
+      .queryEvents({ project: 'keepalive-test' })
+      .some((e) => e.message === 'visibility hidden event'),
+  );
+
+  // Verify reset() cleans up unload listeners
+  reset();
+  assert.equal(winListeners.get('pagehide')?.size ?? 0, 0);
+  assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0);
+});
+
+test('step() isolates user return value and error from telemetry/sanitization failures', async (t) => {
+  const { db, srv } = await setupCollector(t);
+  init({ project: 'ts-safety-test', url: srv.url });
+
+  const throwingGetterObj = {
+    ok: true,
+    get boom(): string {
+      throw new Error('getter exploded');
+    },
+  };
+  const throwingProxy = new Proxy(
+    { tag: 'proxy-ok' },
+    {
+      getPrototypeOf() {
+        throw new Error('proxy trap exploded');
+      },
+    },
+  );
+  const throwingToJson = {
+    value: 99,
+    toJSON() {
+      throw new Error('toJSON exploded');
+    },
+  };
+
+  const syncGetterRes = step('sync_getter', () => throwingGetterObj);
+  assert.equal(syncGetterRes, throwingGetterObj);
+
+  const syncProxyRes = step('sync_proxy', () => throwingProxy);
+  assert.equal(syncProxyRes, throwingProxy);
+
+  const asyncToJsonRes = await step('async_tojson', async () => throwingToJson);
+  assert.equal(asyncToJsonRes, throwingToJson);
+
+  await flush(1000);
+
+  const traces = db.queryTraces({ project: 'ts-safety-test' });
+  assert.equal(traces.length, 3);
+  for (const tr of traces) {
+    assert.equal(tr.status, 'ok');
+  }
+});

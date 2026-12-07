@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -359,4 +360,120 @@ test('runWrappedProcess maps signal exit to 128+signal and handles missing binar
   });
   assert.equal(enoentCode, 1);
   assert.ok(errText().length > 0);
+});
+
+test('runWrappedProcess chunks large noisy event bursts below server 4MB limit without 413 drops', async (t) => {
+  const dir = makeTempDir(t, 'ldbg-burst-chunk-');
+  const db = openDatabase(path.join(dir, 'ldbg.db'));
+  const srv = await startServer({
+    db,
+    port: 0,
+    host: '127.0.0.1',
+    retentionIntervalMs: 0,
+  });
+  t.after(async () => {
+    await srv.close();
+    db.close();
+  });
+
+  // Emit 160 distinct 32KB stdout lines (> 5.1 MB total, exceeding 4MB MAX_BODY_BYTES if unchunked).
+  const scriptPath = path.join(dir, 'noisy.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `const pad = 'x'.repeat(32 * 1024);
+for (let i = 0; i < 160; i++) {
+  process.stdout.write('line-' + i + '-' + pad + '\\n');
+}
+`,
+    'utf8',
+  );
+
+  const outStream = new PassThrough();
+  const errStream = new PassThrough();
+  const code = await runWrappedProcess({
+    command: process.execPath,
+    args: [scriptPath],
+    project: 'noisy-chunk-proj',
+    collectorUrl: srv.url,
+    cwd: dir,
+    streamStdout: outStream,
+    streamStderr: errStream,
+  });
+
+  assert.equal(code, 0);
+
+  const events = db.queryEvents({
+    project: 'noisy-chunk-proj',
+    source: 'stdout',
+    limit: 500,
+  });
+  assert.equal(events.length, 160);
+});
+
+test('runWrappedProcess caps queuedEvents at 5000 by dropping oldest on overflow', async (t) => {
+  const dir = makeTempDir(t, 'ldbg-overflow-cap-');
+  const receivedMessages: string[] = [];
+  let sawFirstEventsPost = false;
+
+  const mockSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/ingest') {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          events?: Array<{ message: string }>;
+        };
+        if (payload.events && payload.events.length > 0) {
+          for (const ev of payload.events) {
+            receivedMessages.push(ev.message);
+          }
+          if (!sawFirstEventsPost) {
+            sawFirstEventsPost = true;
+            setTimeout(() => {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end('{"ok":true,"traceIds":[]}');
+            }, 100);
+            return;
+          }
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true,"traceIds":[]}');
+    });
+  });
+
+  await new Promise<void>((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const addr = mockSrv.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const url = `http://127.0.0.1:${addr.port}`;
+  t.after(async () => {
+    await new Promise<void>((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const scriptPath = path.join(dir, 'flood.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `const lines = [];
+for (let i = 0; i < 5500; i++) lines.push('msg-' + i + '\\n');
+process.stdout.write(lines.join(''));
+`,
+    'utf8',
+  );
+
+  const code = await runWrappedProcess({
+    command: process.execPath,
+    args: [scriptPath],
+    project: 'overflow-proj',
+    collectorUrl: url,
+    cwd: dir,
+    streamStdout: new PassThrough(),
+    streamStderr: new PassThrough(),
+  });
+
+  assert.equal(code, 0);
+  assert.ok(
+    receivedMessages.length <= 5100,
+    `expected overflow cap to bound delivered events, got ${receivedMessages.length}`,
+  );
+  assert.ok(receivedMessages.includes('msg-5499'));
 });

@@ -319,12 +319,21 @@ class TestLdbgHelper(unittest.TestCase):
                 "apikey": "another-key",
                 "secret": "s3cr3t",
                 "token": "raw-tok",
+                "tokens": "raw-toks",
+                "auth_token": "secret-auth",
+                "accessToken": "secret-access",
+                "api_token": "secret-api",
                 "access_token": "tok-123",
                 "password": "pw",
                 "credential": "cred",
                 "prompt_tokens": 42,
                 "completion_tokens": 17,
                 "max_tokens": 1024,
+                "tokenCount": 59,
+                "input_tokens": 40,
+                "output_tokens": 17,
+                "total_tokens": 59,
+                "cached_tokens": 8,
             },
         )
         ldbg.flush(1.0)
@@ -411,6 +420,10 @@ class TestLdbgHelper(unittest.TestCase):
             "apikey",
             "secret",
             "token",
+            "tokens",
+            "auth_token",
+            "accessToken",
+            "api_token",
             "access_token",
             "password",
             "credential",
@@ -420,6 +433,11 @@ class TestLdbgHelper(unittest.TestCase):
         self.assertEqual(data["prompt_tokens"], 42)
         self.assertEqual(data["completion_tokens"], 17)
         self.assertEqual(data["max_tokens"], 1024)
+        self.assertEqual(data["tokenCount"], 59)
+        self.assertEqual(data["input_tokens"], 40)
+        self.assertEqual(data["output_tokens"], 17)
+        self.assertEqual(data["total_tokens"], 59)
+        self.assertEqual(data["cached_tokens"], 8)
 
     def test_offline_collector_never_raises_or_blocks(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -581,6 +599,109 @@ class TestLdbgHelper(unittest.TestCase):
                 for e in events
             )
         )
+
+    def test_step_safety_with_failing_mapping_bad_exc_str_and_context_reset(self) -> None:
+        from collections.abc import Mapping
+
+        class BrokenMapping(Mapping):
+            def __getitem__(self, key: object) -> object:
+                raise RuntimeError("mapping getitem failed")
+
+            def __iter__(self):
+                raise RuntimeError("mapping iter failed")
+
+            def __len__(self) -> int:
+                return 1
+
+        class BadStrError(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("broken __str__")
+
+        ldbg.init(project="py-safety", url=self.collector.url)
+
+        broken = BrokenMapping()
+
+        @ldbg.step("sync_broken_map")
+        def sync_fn() -> BrokenMapping:
+            return broken
+
+        @ldbg.step("async_broken_map")
+        async def async_fn() -> BrokenMapping:
+            return broken
+
+        self.assertIs(sync_fn(), broken)
+        self.assertIs(asyncio.run(async_fn()), broken)
+
+        # Bad __str__ on exception still records error span without crashing sanitizer
+        sanitized_exc = ldbg.sanitize_value(BadStrError())
+        self.assertEqual(sanitized_exc["name"], "BadStrError")
+        self.assertEqual(sanitized_exc["message"], "<BadStrError>")
+
+        # _StepContext.__exit__ resets stack ContextVar even if handle.finish raises
+        ctx = ldbg.step("ctx_reset_check")
+        with mock.patch.object(ldbg.StepHandle, "finish", side_effect=RuntimeError("finish failed")):
+            with ctx:
+                self.assertEqual(len(ctx._active_stack.get()), 1)
+        self.assertEqual(ctx._active_stack.get(), ())
+
+        ldbg.flush(1.0)
+        spans = {s["name"]: s for s in self.collector.all_spans()}
+        self.assertEqual(spans["sync_broken_map"]["status"], "ok")
+        self.assertEqual(spans["sync_broken_map"]["output"], "[Unserializable]")
+        self.assertEqual(spans["async_broken_map"]["status"], "ok")
+        self.assertEqual(spans["async_broken_map"]["output"], "[Unserializable]")
+
+    def test_concurrent_lazy_init_initializes_once(self) -> None:
+        fresh_client = ldbg._LdbgClient()
+        orig_excepthook = sys.excepthook
+        configure_calls = 0
+        orig_configure_locked = fresh_client._configure_locked
+
+        def counted_configure_locked(*args: object, **kwargs: object) -> None:
+            nonlocal configure_calls
+            configure_calls += 1
+            time.sleep(0.02)
+            orig_configure_locked(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"LDBG_URL": self.collector.url, "LDBG_PROJECT": "py-lazy-threads"},
+                    clear=False,
+                ),
+                mock.patch.object(ldbg, "_client", fresh_client),
+                mock.patch.object(
+                    fresh_client, "_configure_locked", side_effect=counted_configure_locked
+                ),
+            ):
+                barrier = threading.Barrier(8)
+                errors: list[BaseException] = []
+
+                def worker(idx: int) -> None:
+                    try:
+                        barrier.wait(timeout=2.0)
+                        with ldbg.step(f"thread_step_{idx}"):
+                            ldbg.log(f"thread_log_{idx}")
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+                fresh_client.flush(1.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(configure_calls, 1)
+                self.assertEqual(len(self.collector.all_runs()), 1)
+                self.assertEqual(len(self.collector.all_spans()), 8)
+                self.assertEqual(len(self.collector.all_events()), 8)
+        finally:
+            sys.excepthook = orig_excepthook
+            if fresh_client._worker is not None:
+                fresh_client._worker.close(timeout=0.5)
 
 
 if __name__ == "__main__":

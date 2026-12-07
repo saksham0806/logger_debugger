@@ -22,6 +22,7 @@ import {
   reset as tsReset,
   step as tsStep,
 } from '../helpers/ts/ldbg.ts';
+import { buildTraceDebugSummary } from '../web/src/api.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -481,4 +482,147 @@ print("PY_DONE", flush=True)
     events: EventRecord[];
   };
   assert.ok(stdoutEvents.some((e) => e.message === 'PY_DONE'));
+});
+
+test('buildTraceDebugSummary indents concurrent nested sibling spans in DFS tree order with orphan/cycle fallback', () => {
+  const traceId = 'a'.repeat(32);
+  const trace: TraceRecord = {
+    traceId,
+    runId: 'run-dfs',
+    project: 'dfs-proj',
+    name: 'root_op',
+    status: 'ok',
+    startedAt: 1000,
+    durationMs: 100,
+    spanCount: 8,
+    errorCount: 0,
+    burstCount: 1,
+    loopDetected: false,
+  };
+
+  // Arriving flat sorted by startedAt ASC (concurrent branches A and B interleaved)
+  const spans: TraceDetail['spans'] = [
+    {
+      spanId: 'root',
+      traceId,
+      parentSpanId: null,
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'browser',
+      name: 'root_op',
+      status: 'ok',
+      startedAt: 1000,
+      durationMs: 100,
+    },
+    {
+      spanId: 'branch_a',
+      traceId,
+      parentSpanId: 'root',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'http',
+      name: 'branch_a',
+      status: 'ok',
+      startedAt: 1010,
+      durationMs: 80,
+    },
+    {
+      spanId: 'branch_b',
+      traceId,
+      parentSpanId: 'root',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'http',
+      name: 'branch_b',
+      status: 'ok',
+      startedAt: 1015,
+      durationMs: 70,
+    },
+    {
+      spanId: 'child_a1',
+      traceId,
+      parentSpanId: 'branch_a',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'rag',
+      name: 'child_a1',
+      status: 'ok',
+      startedAt: 1020,
+      durationMs: 20,
+    },
+    {
+      spanId: 'child_b1',
+      traceId,
+      parentSpanId: 'branch_b',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'llm',
+      name: 'child_b1',
+      status: 'ok',
+      startedAt: 1025,
+      durationMs: 30,
+    },
+    {
+      spanId: 'child_a2',
+      traceId,
+      parentSpanId: 'branch_a',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'fn',
+      name: 'child_a2',
+      status: 'ok',
+      startedAt: 1030,
+      durationMs: 15,
+    },
+    {
+      spanId: 'orphan_span',
+      traceId,
+      parentSpanId: 'missing_parent',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'fn',
+      name: 'orphan_span',
+      status: 'ok',
+      startedAt: 1040,
+      durationMs: 5,
+    },
+    {
+      spanId: 'cyc_1',
+      traceId,
+      parentSpanId: 'cyc_2',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'fn',
+      name: 'cyc_1',
+      status: 'ok',
+      startedAt: 1050,
+      durationMs: 5,
+    },
+    {
+      spanId: 'cyc_2',
+      traceId,
+      parentSpanId: 'cyc_1',
+      runId: 'run-dfs',
+      project: 'dfs-proj',
+      kind: 'fn',
+      name: 'cyc_2',
+      status: 'ok',
+      startedAt: 1055,
+      durationMs: 5,
+    },
+  ];
+
+  const md = buildTraceDebugSummary({ trace, spans, events: [] });
+  const treeSection = md.split('#### Span Tree\n')[1].split('\n\n#### ')[0].split('\n');
+
+  assert.equal(treeSection.length, 9);
+  assert.ok(treeSection[0].startsWith('- [browser] `root_op`'));
+  assert.ok(treeSection[1].startsWith('  - [http] `branch_a`'));
+  assert.ok(treeSection[2].startsWith('    - [rag] `child_a1`'));
+  assert.ok(treeSection[3].startsWith('    - [fn] `child_a2`'));
+  assert.ok(treeSection[4].startsWith('  - [http] `branch_b`'));
+  assert.ok(treeSection[5].startsWith('    - [llm] `child_b1`'));
+  assert.ok(treeSection[6].startsWith('- [fn] `orphan_span`'));
+  assert.ok(treeSection[7].startsWith('- [fn] `cyc_1`'));
+  assert.ok(treeSection[8].startsWith('  - [fn] `cyc_2`'));
 });
