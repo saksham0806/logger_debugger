@@ -1,0 +1,11 @@
+.worktrees/
+.superpowers/
+node_modules/
+dist/
+.vite/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.pytest_cache/
