@@ -149,6 +149,25 @@ test('parseCliArgs parses all subcommands and flags cleanly', () => {
   assert.throws(() => parseCliArgs(['unknown-cmd']), /unknown/i);
 });
 
+test('parseCliArgs validates mcp options', () => {
+  assert.deepEqual(parseCliArgs(['mcp']), { command: 'mcp' });
+  assert.deepEqual(parseCliArgs(['mcp', '--db', '/tmp/a.db']), {
+    command: 'mcp',
+    dbPath: '/tmp/a.db',
+  });
+  assert.deepEqual(parseCliArgs(['mcp', '--db= /tmp/a.db ']), {
+    command: 'mcp',
+    dbPath: '/tmp/a.db',
+  });
+  assert.deepEqual(parseCliArgs(['mcp', '--help']), { command: 'help' });
+  assert.deepEqual(parseCliArgs(['mcp', '-h']), { command: 'help' });
+  assert.throws(() => parseCliArgs(['mcp', '--db']), /--db/i);
+  assert.throws(() => parseCliArgs(['mcp', '--db=']), /--db/i);
+  assert.throws(() => parseCliArgs(['mcp', '--db', '   ']), /--db/i);
+  assert.throws(() => parseCliArgs(['mcp', '--db', '--unknown']), /--db/i);
+  assert.throws(() => parseCliArgs(['mcp', '--unknown']), /unknown option/i);
+});
+
 test('CLI daemon lifecycle: start --bg, status, run, tail, clear --all, and stop', async (t) => {
   const ldbgHome = makeTempDir(t, 'ldbg-cli-home-');
   const port = await getFreePort();

@@ -21,6 +21,7 @@ export type ParsedCliArgs =
   | { command: 'start'; port?: number; bg: boolean }
   | { command: 'stop'; port?: number }
   | { command: 'status'; port?: number }
+  | { command: 'mcp'; dbPath?: string }
   | {
       command: 'run';
       project?: string;
@@ -150,6 +151,26 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const rest = argv.slice(1);
 
   switch (first) {
+    case 'mcp': {
+      let dbPath: string | undefined;
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (matchesFlag(arg, '--db')) {
+          const parsed = readFlagValue(rest, i, '--db');
+          dbPath = parsed.value.trim();
+          if (!dbPath || (arg === '--db' && dbPath.startsWith('-'))) {
+            throw new Error('Missing value for --db');
+          }
+          i = parsed.nextIndex;
+        } else if (arg === '--help' || arg === '-h') {
+          return { command: 'help' };
+        } else {
+          throw new Error(`Unknown option for mcp: ${arg}`);
+        }
+      }
+      return { command: 'mcp', ...(dbPath !== undefined ? { dbPath } : {}) };
+    }
+
     case 'start': {
       let port: number | undefined;
       let bg = false;
@@ -1092,6 +1113,7 @@ function printHelp(): void {
       `  ldbg start [--port N] [--bg]\n` +
       `  ldbg stop\n` +
       `  ldbg status\n` +
+      `  ldbg mcp [--db PATH]\n` +
       `  ldbg run [--project NAME] [--no-autostart] -- <cmd...>\n` +
       `  ldbg tail [--project NAME] [--level LEVEL] [--follow]\n` +
       `  ldbg clear [--project NAME | --all]\n\n` +
@@ -1119,6 +1141,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case 'version':
       process.stdout.write(`${readPackageVersion()}\n`);
       return 0;
+
+    case 'mcp': {
+      const { runMcpStdioServer } = await import('./mcp.js');
+      await runMcpStdioServer({
+        dbPath: parsed.dbPath ?? resolveDbPath(),
+        collectorUrl: () => resolveCollectorTarget().url,
+      });
+      return 0;
+    }
 
     case 'start':
       if (parsed.bg) {

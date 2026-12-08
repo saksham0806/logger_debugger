@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { openDatabase } from '../src/db.js';
 import { createLdbgMcpServer, truncatePayloadForMcp } from '../src/mcp.js';
+import { startServer } from '../src/server.js';
 
 const toolNames = [
   'list_projects', 'list_runs', 'get_recent_errors', 'get_error_groups',
@@ -199,4 +205,88 @@ test('trace formatting retains orphaned and cyclic spans without recursion', asy
   ];
   const detail = formatTraceDetailForMcp({ trace: { traceId: 'trace', runId: 'run', project: 'app', name: 'request', status: 'ok', startedAt: 1, spanCount: 3, errorCount: 0 }, spans, events: [] });
   assert.deepEqual(detail.spans.map((span) => [span.spanId, span.depth]), [['orphan', 0], ['cycle-a', 0], ['cycle-b', 1]]);
+});
+
+test('source CLI serves MCP during concurrent collector writes and shuts down on EOF and SIGTERM', { timeout: 15_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ldbg-mcp-stdio-'));
+  t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+  const listener = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', resolve);
+  });
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', path.resolve(import.meta.dirname, '../src/cli.ts'), 'mcp'],
+    env: { PATH: process.env.PATH ?? '', LDBG_HOME: dir, LDBG_PORT: String(port), LDBG_DB_PATH: '', LDBG_URL: '' },
+    stderr: 'pipe',
+  });
+  let stderr = '';
+  const protocolErrors: Error[] = [];
+  transport.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  const client = new Client({ name: 'ldbg-stdio-test', version: '1.0.0' });
+  client.onerror = (error) => { protocolErrors.push(error); };
+  t.after(async () => { await transport.close(); });
+  await client.connect(transport);
+  const child = (transport as unknown as { _process: ChildProcess })._process;
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), toolNames.toSorted());
+  assert.deepEqual(await call(client, 'list_projects'), { projects: [] });
+  assert.equal((await call(client, 'get_collector_status')).httpCollectorReachable, false);
+
+  const db = openDatabase(path.join(dir, 'ldbg.db'));
+  t.after(() => db.close());
+  const collector = await startServer({ db, port, host: '127.0.0.1', retentionIntervalMs: 0 });
+  t.after(async () => { await collector.close(); });
+  const traceId = 'c'.repeat(32);
+  const spanId = 'c'.repeat(16);
+  const response = await fetch(`${collector.url}/v1/ingest`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      run: { id: 'stdio-run', project: 'app', runtime: 'node', startedAt: 1 },
+      traces: [{ traceId, runId: 'stdio-run', project: 'app', name: 'request', status: 'error', startedAt: 1, burstCount: 5, loopDetected: true }],
+      spans: [{ spanId, traceId, runId: 'stdio-run', project: 'app', kind: 'fn', name: 'retrieve', status: 'error', startedAt: 1, durationMs: 10, sourceFile: 'app.py', sourceLine: 15, error: { message: 'query failure' } }],
+      events: [{ runId: 'stdio-run', project: 'app', source: 'stdout', level: 'info', message: 'stdout message', createdAt: 2 }],
+    }),
+  });
+  assert.equal(response.status, 200, await response.text());
+  assert.equal((await call(client, 'get_recent_errors')).errors[0].traceId, traceId);
+  assert.equal((await call(client, 'get_error_groups')).groups[0].sampleTraceId, traceId);
+  assert.equal((await call(client, 'search_spans', { name: 'retrieve' })).spans[0].spanId, spanId);
+  assert.equal((await call(client, 'get_trace_detail', { trace_id: traceId })).spans[0].spanId, spanId);
+  assert.equal((await call(client, 'inspect_span', { span_id: spanId })).span.spanId, spanId);
+  assert.equal((await call(client, 'get_loop_bursts')).traces[0].burstCount, 5);
+  assert.equal((await call(client, 'tail_events')).events[0].message, 'stdout message');
+  assert.equal((await call(client, 'get_collector_status')).httpCollectorReachable, true);
+
+  const startedAt = Date.now();
+  await client.close();
+  assert.deepEqual(await exit, { code: 0, signal: null });
+  assert.ok(Date.now() - startedAt < 2000, 'MCP server did not exit within 2 seconds');
+  assert.deepEqual(protocolErrors, []);
+  assert.doesNotMatch(stderr, /ExperimentalWarning/);
+
+  const signalTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', path.resolve(import.meta.dirname, '../src/cli.ts'), 'mcp'],
+    env: { PATH: process.env.PATH ?? '', LDBG_HOME: dir, LDBG_PORT: String(port), LDBG_DB_PATH: '', LDBG_URL: '' },
+    stderr: 'pipe',
+  });
+  const signalClient = new Client({ name: 'ldbg-signal-test', version: '1.0.0' });
+  t.after(async () => { await signalTransport.close(); });
+  await signalClient.connect(signalTransport);
+  const signalChild = (signalTransport as unknown as { _process: ChildProcess })._process;
+  const signalExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    signalChild.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  signalChild.kill('SIGTERM');
+  assert.deepEqual(await signalExit, { code: 0, signal: null });
 });
