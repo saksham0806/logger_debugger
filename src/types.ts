@@ -106,6 +106,8 @@ export interface QueryFilters {
   runId?: string;
   status?: SpanStatus;
   level?: EventLevel;
+  minLevel?: EventLevel;
+  order?: 'asc' | 'desc';
   source?: EventSource;
   gitCommit?: string;
   q?: string;
@@ -142,4 +144,57 @@ export interface HealthInfo {
     spans: number;
     events: number;
   };
+}
+
+export interface SpanQueryFilters {
+  project?: string; runId?: string; traceId?: string; kind?: SpanKind; status?: SpanStatus;
+  name?: string; minDurationMs?: number; q?: string; sinceMs?: number;
+  sort?: 'newest' | 'slowest'; limit?: number; offset?: number;
+}
+
+export interface RecentErrorItem {
+  kind: 'trace' | 'event'; project: string; runId: string; traceId: string | null;
+  spanId?: string | null; eventId?: number | null; timestamp: number; title: string;
+  message: string; sourceFile?: string | null; sourceLine?: number | null;
+  gitBranch?: string | null; gitCommit?: string | null; gitDirty?: boolean;
+  burstCount: number; loopDetected?: boolean; error?: unknown;
+}
+export interface ErrorGroupItem {
+  signature: string; kind: 'trace' | 'event'; exampleMessage: string; count: number;
+  rowCount: number; firstSeenAt: number; lastSeenAt: number; sourceFile?: string | null;
+  sourceLine?: number | null; gitCommits: string[]; sampleTraceId?: string | null;
+  sampleSpanId?: string | null; sampleRunId: string;
+}
+export type SpanSearchItem = SpanRecord & { traceName?: string | null; traceStatus?: SpanStatus | null; gitCommit?: string | null };
+export interface SpanDetailResult { trace: TraceRecord; span: SpanRecord; childSpans: SpanRecord[]; events: EventRecord[] }
+export interface LoopBurstsResult { traces: TraceRecord[]; events: EventRecord[] }
+export interface SourceSearchResult { spans: SpanSearchItem[]; events: EventRecord[] }
+export interface RunSummaryResult {
+  run: RunRecord;
+  traceCounts: { total: number; ok: number; error: number; running: number; loopDetected: number };
+  eventCountsByLevel: { debug: number; info: number; warn: number; error: number };
+  slowestSpans: SpanSearchItem[]; topErrors: RecentErrorItem[]; loopBursts: LoopBurstsResult;
+}
+export interface RunSpanPerfDiff {
+  kind: SpanKind; name: string; baseCount: number; targetCount: number;
+  baseErrorCount: number; targetErrorCount: number; baseAvgDurationMs: number | null;
+  targetAvgDurationMs: number | null; baseMaxDurationMs: number | null;
+  targetMaxDurationMs: number | null; avgDurationDeltaMs: number | null;
+}
+export interface RunComparisonResult {
+  baseRun: RunRecord; targetRun: RunRecord;
+  gitChanged: { branchChanged: boolean; commitChanged: boolean; baseBranch: string | null; targetBranch: string | null; baseCommit: string | null; targetCommit: string | null; baseDirty: boolean; targetDirty: boolean };
+  summaryDiff: { baseTraces: number; targetTraces: number; baseErrors: number; targetErrors: number; baseErrorRate: number; targetErrorRate: number; errorRateDelta: number; baseLoops: number; targetLoops: number };
+  spanPerfDiff: RunSpanPerfDiff[]; newErrors: string[]; resolvedErrors: string[];
+}
+export interface TraceSpanDiff {
+  key: string; kind: SpanKind; name: string; occurrence: number; spanIdA: string | null; spanIdB: string | null;
+  statusA: SpanStatus | null; statusB: SpanStatus | null; durationMsA: number | null;
+  durationMsB: number | null; durationDeltaMs: number | null;
+  metaDiff: Record<string, { a: unknown; b: unknown }>; errorA: unknown; errorB: unknown;
+}
+export interface TraceComparisonResult { traceA: TraceRecord; traceB: TraceRecord; durationDeltaMs: number | null; spanDiffs: TraceSpanDiff[] }
+export interface CollectorStatusInfo {
+  dbPath: string; dbSizeBytes: number; counts: { runs: number; traces: number; spans: number; events: number };
+  runningTraceCount: number; stuckRunningTraceCount: number; oldestRecordAt: number | null; newestRecordAt: number | null;
 }

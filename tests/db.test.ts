@@ -1398,3 +1398,184 @@ test('clearData({ runId }) and pruneRetention handle cross-process traces, spans
   // Check health counts have zero orphan spans
   assert.equal(db2.getHealth().counts.spans, 2);
 });
+
+test('MCP read queries cover cross-process errors, filters, comparisons and collector status', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const empty = db.getCollectorStatus();
+  assert.equal(empty.dbSizeBytes, 0);
+  assert.equal(empty.oldestRecordAt, null);
+  assert.equal(empty.newestRecordAt, null);
+  db.ingest({ run: { id: 'web', project: 'app', runtime: 'browser', startedAt: 1000, gitCommit: 'web' }, traces: [
+    { traceId: 'trace-a', runId: 'web', project: 'app', name: 'request', status: 'error', startedAt: 1000 },
+    { traceId: 'trace-b', runId: 'web', project: 'app', name: 'request', status: 'ok', startedAt: 5000 },
+  ] });
+  db.ingest({ run: { id: 'api', project: 'app', runtime: 'python', startedAt: 1000, gitCommit: 'api' }, spans: [
+    { spanId: 'span-a', traceId: 'trace-a', runId: 'api', project: 'app', kind: 'fn', name: 'my_task', status: 'error', startedAt: 1100, durationMs: 20, sourceFile: 'my_rag_module.py', sourceLine: 42, error: { name: 'Error', message: 'Error: failed 123' }, meta: { nested: { a: 1 } } },
+    { spanId: 'span-b', traceId: 'trace-b', runId: 'api', project: 'app', kind: 'fn', name: 'my_task', status: 'ok', startedAt: 5100, sourceFile: 'myXragXmodule.py', sourceLine: 42, meta: { nested: { a: 2 } } },
+    { spanId: 'child', traceId: 'trace-a', parentSpanId: 'span-a', runId: 'api', project: 'app', kind: 'fn', name: 'child', status: 'ok', startedAt: 1200, durationMs: 5 },
+  ], events: [
+    { runId: 'api', traceId: 'trace-a', spanId: 'span-a', project: 'app', level: 'error', source: 'sdk', message: 'attached', createdAt: 1200 },
+    { runId: 'api', project: 'app', level: 'warn', source: 'stdout', message: 'warning', sourceFile: 'my_rag_module.py', sourceLine: 43, createdAt: 1300 },
+    { runId: 'api', project: 'app', level: 'error', source: 'stderr', message: 'standalone 987', createdAt: 1400 },
+  ] });
+  assert.deepEqual(db.queryEvents({ minLevel: 'warn', order: 'asc' }).map(e => e.message), ['attached', 'warning', 'standalone 987']);
+  assert.deepEqual(db.queryEvents({ level: 'warn' }).map(e => e.message), ['warning']);
+  const errors = db.getRecentErrors({ runId: 'api' });
+  assert.equal(errors.length, 2);
+  assert.equal(errors[1].message, 'Error: failed 123');
+  assert.equal(errors[1].gitCommit, 'api');
+  assert.equal(errors[1].sourceLine, 42);
+  assert.equal(db.getErrorGroups({ runId: 'api' }).length, 2);
+  assert.deepEqual(db.searchSpans({ name: 'my_task', sort: 'slowest' }).map(s => s.spanId), ['span-a', 'span-b']);
+  assert.deepEqual(db.searchSpans({ q: 'my_rag_module', kind: 'fn', status: 'error', minDurationMs: 10 }).map(s => s.spanId), ['span-a']);
+  assert.deepEqual(db.getSpanDetail('span-a')?.childSpans.map(s => s.spanId), ['child']);
+  assert.equal(db.getSpanDetail('missing'), null);
+  const source = db.searchBySource({ file: 'my_rag_module.py', line: 42, lineWindow: 1 });
+  assert.deepEqual(source.spans.map(s => s.spanId), ['span-a']);
+  assert.deepEqual(source.events.map(e => e.message), ['warning']);
+  assert.equal(db.getRunSummary('api')?.traceCounts.total, 2);
+  assert.equal(db.getRunSummary('api')?.traceCounts.error, 1);
+  assert.equal(db.getRunSummary('missing'), null);
+  assert.deepEqual(db.getLoopBursts({}), { traces: [], events: [] });
+  const comparison = db.compareTraces('trace-a', 'trace-b');
+  assert.ok(comparison);
+  assert.equal(comparison.durationDeltaMs, null);
+  assert.deepEqual(comparison.spanDiffs[0].metaDiff.nested, { a: { a: 1 }, b: { a: 2 } });
+  assert.equal(comparison.spanDiffs[0].durationDeltaMs, null);
+  assert.equal(db.compareRuns('api', 'missing'), null);
+  assert.equal(db.compareTraces('trace-a', 'missing'), null);
+});
+
+test('MCP groups aggregate bursts and compare run performance with null durations', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  db.ingest({ run: { id: 'one', project: 'p', runtime: 'node', startedAt: 100, gitCommit: 'aaaa' }, traces: [
+    { traceId: 'a1', runId: 'one', project: 'p', name: 'call', status: 'error', startedAt: 100, burstCount: 3, loopDetected: true },
+  ], spans: [
+    { spanId: 'a1s', traceId: 'a1', runId: 'one', project: 'p', kind: 'fn', name: 'fetch', status: 'error', startedAt: 100, error: { message: 'failed 123' } },
+  ], events: [
+    { runId: 'one', project: 'p', level: 'error', source: 'stderr', message: 'failed 456', burstCount: 4, createdAt: 5000 },
+    { runId: 'one', project: 'p', level: 'info', source: 'stdout', message: 'repeat', burstCount: 2, createdAt: 5001 },
+  ] });
+  db.ingest({ run: { id: 'two', project: 'p', runtime: 'node', startedAt: 8000, gitCommit: 'bbbb' }, traces: [
+    { traceId: 'a2', runId: 'two', project: 'p', name: 'call', status: 'error', startedAt: 8000 },
+  ], spans: [
+    { spanId: 'a2s', traceId: 'a2', runId: 'two', project: 'p', kind: 'fn', name: 'fetch', status: 'error', startedAt: 8000, durationMs: 30, error: 'failed 789' },
+  ] });
+  const group = db.getErrorGroups({})[0];
+  assert.equal(group.count, 8);
+  assert.equal(group.rowCount, 3);
+  assert.deepEqual(new Set(group.gitCommits), new Set(['aaaa', 'bbbb']));
+  assert.equal(db.getErrorGroups({ sinceMs: 6000 })[0].count, 1);
+  const bursts = db.getLoopBursts({ runId: 'one' });
+  assert.equal(bursts.traces[0].burstCount, 3);
+  assert.deepEqual(bursts.events.map(event => event.burstCount), [4, 2]);
+  assert.equal(db.getRunSummary('one')?.eventCountsByLevel.error, 4);
+  assert.equal(db.getRunSummary('one')?.eventCountsByLevel.info, 2);
+  assert.equal(db.getRunSummary('one')?.slowestSpans.length, 0);
+  const comparison = db.compareRuns('one', 'two');
+  assert.ok(comparison);
+  assert.equal(comparison.spanPerfDiff[0].baseAvgDurationMs, null);
+  assert.equal(comparison.spanPerfDiff[0].targetAvgDurationMs, 30);
+  assert.equal(comparison.spanPerfDiff[0].avgDurationDeltaMs, null);
+  assert.deepEqual(comparison.newErrors, []);
+  assert.deepEqual(comparison.resolvedErrors, []);
+  db.ingest({ run: { id: 'empty', project: 'p', runtime: 'node', startedAt: 1 } });
+  assert.equal(db.compareRuns('empty', 'empty')?.summaryDiff.errorRateDelta, 0);
+  db.ingest({ run: { id: 'negative', project: 'p', runtime: 'node', startedAt: 1 }, spans: [
+    { spanId: 'negative-span', traceId: 'negative-trace', runId: 'negative', project: 'p', kind: 'fn', name: 'span', status: 'ok', startedAt: 1, durationMs: -1 },
+  ] });
+  assert.equal(db.getRunSummary('negative')?.slowestSpans[0].durationMs, -1);
+});
+
+test('MCP collector status reports file sizes and stale running traces', (t) => {
+  const filename = makeTempDbPath(t);
+  const db = openDatabase(filename);
+  t.after(() => db.close());
+  const startedAt = Date.now() - 40_000;
+  db.ingest({ run: { id: 'run', project: 'p', runtime: 'node', startedAt }, traces: [
+    { traceId: 'running', runId: 'run', project: 'p', name: 'pending', status: 'running', startedAt },
+  ] });
+  const status = db.getCollectorStatus();
+  const size = [filename, `${filename}-wal`, `${filename}-shm`].reduce((sum, file) => {
+    try { return sum + fs.statSync(file).size; } catch { return sum; }
+  }, 0);
+  assert.equal(status.dbSizeBytes, size);
+  assert.equal(status.runningTraceCount, 1);
+  assert.equal(status.stuckRunningTraceCount, 1);
+  assert.equal(status.oldestRecordAt, startedAt);
+  assert.equal(status.newestRecordAt, startedAt);
+});
+
+test('MCP error messages, grouping signatures and trace comparison preserve edge cases', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  db.ingest({ run: { id: 'a', project: 'p', runtime: 'node', startedAt: 100 }, traces: [
+    { traceId: 'first', runId: 'a', project: 'p', name: 'first', status: 'error', startedAt: 100 },
+    { traceId: 'second', runId: 'a', project: 'p', name: 'second', status: 'error', startedAt: 5000 },
+    { traceId: 'third', runId: 'a', project: 'p', name: 'third', status: 'error', startedAt: 9000 },
+  ], spans: [
+    { spanId: 'first-span', traceId: 'first', runId: 'a', project: 'p', kind: 'fn', name: 'same', status: 'error', startedAt: 100, durationMs: 10, error: { name: 'Error', message: 'failed 12' } },
+    { spanId: 'second-span', traceId: 'second', runId: 'a', project: 'p', kind: 'fn', name: 'same', status: 'error', startedAt: 5000, durationMs: 25, error: { message: 'failed 56' } },
+    { spanId: 'third-span', traceId: 'third', runId: 'a', project: 'p', kind: 'fn', name: 'different', status: 'error', startedAt: 9000, error: 'failed 78' },
+    { spanId: 'second-extra', traceId: 'second', runId: 'a', project: 'p', kind: 'fn', name: 'same', status: 'ok', startedAt: 5001, durationMs: 5 },
+  ] });
+  const errors = db.getRecentErrors({});
+  assert.deepEqual(errors.map(error => error.message), ['failed 78', 'failed 56', 'Error: failed 12']);
+  const diff = db.compareTraces('first', 'second');
+  assert.ok(diff);
+  assert.equal(diff.durationDeltaMs, 15);
+  assert.equal(diff.spanDiffs[0].durationDeltaMs, 15);
+  assert.equal(diff.spanDiffs[1].spanIdA, null);
+  assert.equal(diff.spanDiffs[1].occurrence, 2);
+  assert.equal(db.compareTraces('first', 'third')?.spanDiffs.length, 2);
+  db.ingest({ events: [
+    { runId: 'a', project: 'p', level: 'error', source: 'stderr', message: 'request aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee id 0xabcdef1234 count 20', createdAt: 10000 },
+    { runId: 'a', project: 'p', level: 'error', source: 'stderr', message: 'request 11111111-2222-3333-4444-555555555555 id 0xabcdef5678 count 21', createdAt: 13000 },
+  ] });
+  assert.equal(db.getErrorGroups({})[0].rowCount, 2);
+});
+
+test('MCP grouping normalizes short hex and long decimal values consistently', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  db.ingest({ run: { id: 'run', project: 'p', runtime: 'node', startedAt: 1 }, events: [
+    { runId: 'run', project: 'p', level: 'error', source: 'stderr', message: 'address 0x12 count 12345678', createdAt: 1 },
+    { runId: 'run', project: 'p', level: 'error', source: 'stderr', message: 'address 0x34 count 123', createdAt: 5000 },
+  ] });
+  assert.equal(db.getErrorGroups({})[0].rowCount, 2);
+});
+
+test('MCP trace comparison handles metadata keys inherited from Object.prototype', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  db.ingest({ run: { id: 'run', project: 'p', runtime: 'node', startedAt: 1 }, spans: [
+    { spanId: 'a', traceId: 'a', runId: 'run', project: 'p', kind: 'fn', name: 'span', status: 'ok', startedAt: 1, meta: JSON.parse('{"__proto__":1,"constructor":"first"}') },
+    { spanId: 'b', traceId: 'b', runId: 'run', project: 'p', kind: 'fn', name: 'span', status: 'ok', startedAt: 2, meta: JSON.parse('{"__proto__":2,"toString":"second"}') },
+  ] });
+  const diff = db.compareTraces('a', 'b')!.spanDiffs[0].metaDiff;
+  assert.equal(Object.hasOwn(diff, '__proto__'), true);
+  assert.deepEqual(diff.__proto__, { a: 1, b: 2 });
+  assert.deepEqual(diff.constructor, { a: 'first', b: undefined });
+  assert.deepEqual(diff.toString, { a: undefined, b: 'second' });
+});
+
+test('MCP grouping handles more events than the JavaScript argument limit', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const filename = makeTempDbPath(t);
+  const db = openDatabase(filename);
+  t.after(() => db.close());
+  db.ingest({ run: { id: 'run', project: 'p', runtime: 'node', startedAt: 1 } });
+  const connection = new DatabaseSync(filename);
+  try {
+    connection.exec(`WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM seq WHERE x < 140000)
+      INSERT INTO events(run_id, project, level, source, message, created_at)
+      SELECT 'run', 'p', 'error', 'stderr', 'same error', x FROM seq`);
+  } finally {
+    connection.close();
+  }
+  const groups = db.getErrorGroups({});
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].count, 140000);
+});

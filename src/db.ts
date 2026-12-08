@@ -2,9 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { sanitizeIngestBatch } from './sanitize.js';
 import type {
+  CollectorStatusInfo, ErrorGroupItem, LoopBurstsResult, RecentErrorItem,
+  RunComparisonResult, RunSummaryResult, SourceSearchResult, SpanDetailResult,
+  SpanQueryFilters, SpanSearchItem, TraceComparisonResult, TraceSpanDiff,
   EventLevel,
   EventRecord,
   EventSource,
@@ -35,6 +39,16 @@ export interface LdbgDatabase {
   queryTraces(filters: QueryFilters): TraceRecord[];
   getTraceDetail(traceId: string): TraceDetail | null;
   queryEvents(filters: QueryFilters): EventRecord[];
+  getRecentErrors(filters: QueryFilters): RecentErrorItem[];
+  getErrorGroups(filters: QueryFilters): ErrorGroupItem[];
+  searchSpans(filters: SpanQueryFilters): SpanSearchItem[];
+  getSpanDetail(spanId: string): SpanDetailResult | null;
+  getRunSummary(runId: string): RunSummaryResult | null;
+  getLoopBursts(filters: QueryFilters): LoopBurstsResult;
+  searchBySource(filters: { file: string; line?: number; lineWindow?: number; project?: string; runId?: string; limit?: number }): SourceSearchResult;
+  compareRuns(baseRunId: string, targetRunId: string): RunComparisonResult | null;
+  compareTraces(traceAId: string, traceBId: string): TraceComparisonResult | null;
+  getCollectorStatus(): CollectorStatusInfo;
   clearData(target: { project?: string; runId?: string; all?: boolean }): void;
   pruneRetention(
     maxAgeDays?: number,
@@ -154,6 +168,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_events_trace_id ON events(trace_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_events_span_id ON events(span_id);
 CREATE INDEX IF NOT EXISTS idx_events_project_created ON events(project, created_at DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS traces_fts USING fts5(name);
@@ -384,6 +399,10 @@ function trimBurstMap<K, V extends { lastTs: number }>(
 
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
+}
+
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
 }
 
 /**
@@ -1407,6 +1426,12 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
       where.push('e.level = ?');
       params.push(filters.level);
     }
+    if (filters.minLevel) {
+      const levels: EventLevel[] = ['debug', 'info', 'warn', 'error'];
+      const allowed = levels.slice(levels.indexOf(filters.minLevel));
+      where.push(`e.level IN (${placeholders(allowed.length)})`);
+      params.push(...allowed);
+    }
     if (filters.source) {
       where.push('e.source = ?');
       params.push(filters.source);
@@ -1436,11 +1461,297 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     const sql = `
       SELECT e.* FROM events e
       ${whereSql}
-      ORDER BY e.created_at DESC, e.id DESC
+      ORDER BY e.created_at ${filters.order === 'asc' ? 'ASC' : 'DESC'}, e.id ${filters.order === 'asc' ? 'ASC' : 'DESC'}
       LIMIT ? OFFSET ?
     `;
 
     return (db.prepare(sql).all(...params) as DbRow[]).map(rowToEvent);
+  }
+
+  function searchSpans(filters: SpanQueryFilters): SpanSearchItem[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    const add = (clause: string, value: SQLInputValue | undefined): void => {
+      if (value !== undefined) { where.push(clause); params.push(value); }
+    };
+    add('s.project = ?', filters.project);
+    add('s.run_id = ?', filters.runId);
+    add('s.trace_id = ?', filters.traceId);
+    add('s.kind = ?', filters.kind);
+    add('s.status = ?', filters.status);
+    add("s.name LIKE ? ESCAPE '\\'", filters.name === undefined ? undefined : `%${escapeSqlLike(filters.name)}%`);
+    add('s.duration_ms >= ?', filters.minDurationMs);
+    add('s.started_at >= ?', filters.sinceMs);
+    const q = toFtsQuery(filters.q);
+    if (q) add('s.rowid IN (SELECT rowid FROM spans_fts WHERE spans_fts MATCH ?)', q);
+    params.push(Math.max(1, Math.floor(filters.limit ?? 30)), Math.max(0, Math.floor(filters.offset ?? 0)));
+    const order = filters.sort === 'slowest' ? 's.duration_ms IS NULL, s.duration_ms DESC, s.started_at DESC' : 's.started_at DESC';
+    const sql = `SELECT s.*, t.name AS trace_name, t.status AS trace_status,
+      COALESCE(r.git_commit, t.git_commit) AS span_git_commit
+      FROM spans s LEFT JOIN traces t ON t.trace_id = s.trace_id
+      LEFT JOIN runs r ON r.id = s.run_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY ${order}, s.rowid DESC LIMIT ? OFFSET ?`;
+    return (db.prepare(sql).all(...params) as DbRow[]).map((row) => ({
+      ...rowToSpan(row), traceName: row.trace_name == null ? null : String(row.trace_name),
+      traceStatus: row.trace_status == null ? null : String(row.trace_status) as SpanStatus,
+      gitCommit: row.span_git_commit == null ? null : String(row.span_git_commit),
+    }));
+  }
+
+  function getSpanDetail(spanId: string): SpanDetailResult | null {
+    const row = stmtSelectSpan.get(spanId) as DbRow | undefined;
+    if (!row) return null;
+    const span = rowToSpan(row);
+    const traceRow = stmtSelectTrace.get(span.traceId) as DbRow | undefined;
+    if (!traceRow) return null;
+    return {
+      trace: rowToTrace(traceRow), span,
+      childSpans: (db.prepare('SELECT * FROM spans WHERE trace_id = ? AND parent_span_id = ? ORDER BY started_at, rowid').all(span.traceId, spanId) as DbRow[]).map(rowToSpan),
+      events: (db.prepare('SELECT * FROM events WHERE span_id = ? ORDER BY created_at, id').all(spanId) as DbRow[]).map(rowToEvent),
+    };
+  }
+
+  function getRecentErrors(filters: QueryFilters): RecentErrorItem[] {
+    const traces = queryTraces({ project: filters.project, runId: filters.runId, sinceMs: filters.sinceMs, status: 'error', limit: filters.limit ?? 20 });
+    const errorSpan = db.prepare(`SELECT s.span_id, s.source_file, s.source_line, s.error_json,
+        r.git_branch AS span_branch, r.git_commit AS span_commit, r.git_dirty AS span_dirty
+      FROM spans s LEFT JOIN runs r ON r.id = s.run_id WHERE s.trace_id = ? AND s.status = 'error'
+      ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1`);
+    const errors: RecentErrorItem[] = traces.map((trace) => {
+      const row = errorSpan.get(trace.traceId) as DbRow | undefined;
+      const error = parseJsonText(row?.error_json);
+      let message = extractErrorMsg(error);
+      if (error && typeof error === 'object' && 'name' in error && typeof error.name === 'string' && error.name && message && !message.startsWith(`${error.name}: `)) {
+        message = `${error.name}: ${message}`;
+      }
+      return {
+        kind: 'trace', project: trace.project, runId: trace.runId, traceId: trace.traceId,
+        spanId: row?.span_id == null ? null : String(row.span_id), timestamp: trace.startedAt, title: trace.name,
+        message: message || trace.name, sourceFile: row?.source_file == null ? null : String(row.source_file),
+        sourceLine: row?.source_line == null ? null : Number(row.source_line),
+        gitBranch: row?.span_branch == null ? trace.gitBranch : String(row.span_branch),
+        gitCommit: row?.span_commit == null ? trace.gitCommit : String(row.span_commit),
+        gitDirty: row?.span_dirty == null ? trace.gitDirty : Boolean(row.span_dirty),
+        burstCount: trace.burstCount ?? 1, loopDetected: trace.loopDetected, error,
+      };
+    });
+    const where = ["e.level = 'error'", 'e.trace_id IS NULL'];
+    const params: SQLInputValue[] = [];
+    if (filters.project) { where.push('e.project = ?'); params.push(filters.project); }
+    if (filters.runId) { where.push('e.run_id = ?'); params.push(filters.runId); }
+    if (filters.sinceMs !== undefined) { where.push('e.created_at >= ?'); params.push(filters.sinceMs); }
+    params.push(Math.max(1, Math.floor(filters.limit ?? 20)));
+    const rows = db.prepare(`SELECT e.id, e.run_id, e.span_id, e.project, e.message, e.source_file,
+      e.source_line, e.burst_count, e.created_at, r.git_branch, r.git_commit, r.git_dirty FROM events e
+      LEFT JOIN runs r ON r.id = e.run_id WHERE ${where.join(' AND ')}
+      ORDER BY e.created_at DESC, e.id DESC LIMIT ?`).all(...params) as DbRow[];
+    for (const row of rows) {
+      const message = String(row.message);
+      errors.push({ kind: 'event', project: String(row.project), runId: String(row.run_id), traceId: null,
+        spanId: row.span_id == null ? null : String(row.span_id), eventId: Number(row.id),
+        timestamp: Number(row.created_at), title: message, message,
+        sourceFile: row.source_file == null ? null : String(row.source_file),
+        sourceLine: row.source_line == null ? null : Number(row.source_line),
+        gitBranch: row.git_branch == null ? null : String(row.git_branch),
+        gitCommit: row.git_commit == null ? null : String(row.git_commit),
+        gitDirty: row.git_dirty == null ? undefined : Boolean(row.git_dirty), burstCount: Number(row.burst_count ?? 1) });
+    }
+    return errors.sort((a, b) => b.timestamp - a.timestamp).slice(0, filters.limit ?? 20);
+  }
+
+  function getErrorGroups(filters: QueryFilters): ErrorGroupItem[] {
+    const groups = new Map<string, ErrorGroupItem>();
+    const errors = getRecentErrors({ ...filters, limit: Number.MAX_SAFE_INTEGER });
+    for (const error of errors) {
+      const signature = error.message.toLowerCase()
+        .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+        .replace(/\b0x[0-9a-f]+\b/gi, '<hex>')
+        .replace(/\b(?=[0-9a-f]*[a-f])[0-9a-f]{8,}\b/gi, '<hex>')
+        .replace(/\b\d+(?:\.\d+)?\b/g, '<n>');
+      const group = groups.get(signature);
+      if (group) {
+        group.count += error.burstCount;
+        group.rowCount += 1;
+        group.firstSeenAt = Math.min(group.firstSeenAt, error.timestamp);
+        group.lastSeenAt = Math.max(group.lastSeenAt, error.timestamp);
+        if (error.gitCommit && !group.gitCommits.includes(error.gitCommit)) group.gitCommits.push(error.gitCommit);
+      } else {
+        groups.set(signature, { signature, kind: error.kind, exampleMessage: error.message,
+          count: error.burstCount, rowCount: 1, firstSeenAt: error.timestamp, lastSeenAt: error.timestamp,
+          sourceFile: error.sourceFile, sourceLine: error.sourceLine, gitCommits: error.gitCommit ? [error.gitCommit] : [],
+          sampleTraceId: error.traceId, sampleSpanId: error.spanId, sampleRunId: error.runId });
+      }
+    }
+    return [...groups.values()].sort((a, b) => b.count - a.count || b.lastSeenAt - a.lastSeenAt).slice(0, filters.limit ?? 20);
+  }
+
+  function getLoopBursts(filters: QueryFilters): LoopBurstsResult {
+    const traceWhere = ['(t.loop_detected = 1 OR t.burst_count > 1)'];
+    const eventWhere = ['e.burst_count > 1'];
+    const traceParams: SQLInputValue[] = [];
+    const eventParams: SQLInputValue[] = [];
+    if (filters.project) { traceWhere.push('t.project = ?'); eventWhere.push('e.project = ?'); traceParams.push(filters.project); eventParams.push(filters.project); }
+    if (filters.runId) {
+      traceWhere.push('(t.run_id = ? OR EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.run_id = ?))');
+      traceParams.push(filters.runId, filters.runId);
+      eventWhere.push('e.run_id = ?'); eventParams.push(filters.runId);
+    }
+    if (filters.sinceMs !== undefined) { traceWhere.push('t.started_at >= ?'); eventWhere.push('e.created_at >= ?'); traceParams.push(filters.sinceMs); eventParams.push(filters.sinceMs); }
+    const limit = Math.max(1, Math.floor(filters.limit ?? 20));
+    traceParams.push(limit); eventParams.push(limit);
+    return {
+      traces: (db.prepare(`SELECT t.* FROM traces t WHERE ${traceWhere.join(' AND ')} ORDER BY t.burst_count DESC, t.started_at DESC LIMIT ?`).all(...traceParams) as DbRow[]).map(rowToTrace),
+      events: (db.prepare(`SELECT e.* FROM events e WHERE ${eventWhere.join(' AND ')} ORDER BY e.burst_count DESC, e.created_at DESC LIMIT ?`).all(...eventParams) as DbRow[]).map(rowToEvent),
+    };
+  }
+
+  function searchBySource(filters: { file: string; line?: number; lineWindow?: number; project?: string; runId?: string; limit?: number }): SourceSearchResult {
+    const select = (alias: 's' | 'e'): { sql: string; params: SQLInputValue[] } => {
+      const where = [`${alias}.source_file LIKE ? ESCAPE '\\'`];
+      const params: SQLInputValue[] = [`%${escapeSqlLike(filters.file)}%`];
+      if (filters.line !== undefined) {
+        const window = Math.max(0, filters.lineWindow ?? 0);
+        where.push(`${alias}.source_line BETWEEN ? AND ?`); params.push(filters.line - window, filters.line + window);
+      }
+      if (filters.project) { where.push(`${alias}.project = ?`); params.push(filters.project); }
+      if (filters.runId) { where.push(`${alias}.run_id = ?`); params.push(filters.runId); }
+      params.push(Math.max(1, Math.floor(filters.limit ?? 30)));
+      return { sql: where.join(' AND '), params };
+    };
+    const spans = select('s'); const events = select('e');
+    const spanRows = db.prepare(`SELECT s.*, t.name AS trace_name, t.status AS trace_status,
+      COALESCE(r.git_commit, t.git_commit) AS span_git_commit FROM spans s
+      LEFT JOIN traces t ON t.trace_id = s.trace_id LEFT JOIN runs r ON r.id = s.run_id
+      WHERE ${spans.sql} ORDER BY s.started_at DESC, s.rowid DESC LIMIT ?`).all(...spans.params) as DbRow[];
+    return {
+      spans: spanRows.map((row) => ({ ...rowToSpan(row),
+        traceName: row.trace_name == null ? null : String(row.trace_name),
+        traceStatus: row.trace_status == null ? null : String(row.trace_status) as SpanStatus,
+        gitCommit: row.span_git_commit == null ? null : String(row.span_git_commit) })),
+      events: (db.prepare(`SELECT e.* FROM events e WHERE ${events.sql} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`).all(...events.params) as DbRow[]).map(rowToEvent),
+    };
+  }
+
+  function getRunSummary(runId: string): RunSummaryResult | null {
+    const row = stmtSelectRun.get(runId) as DbRow | undefined;
+    if (!row) return null;
+    const traceRows = db.prepare(`SELECT t.status, t.loop_detected FROM traces t WHERE t.run_id = ?
+      OR EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.run_id = ?)`).all(runId, runId) as DbRow[];
+    const traceCounts = { total: traceRows.length, ok: 0, error: 0, running: 0, loopDetected: 0 };
+    for (const trace of traceRows) {
+      const status = String(trace.status) as SpanStatus;
+      if (status in traceCounts) traceCounts[status] += 1;
+      if (trace.loop_detected) traceCounts.loopDetected += 1;
+    }
+    const eventCountsByLevel = { debug: 0, info: 0, warn: 0, error: 0 };
+    const counts = db.prepare('SELECT level, SUM(burst_count) AS count FROM events WHERE run_id = ? GROUP BY level').all(runId) as DbRow[];
+    for (const item of counts) {
+      const level = String(item.level) as EventLevel;
+      if (level in eventCountsByLevel) eventCountsByLevel[level] = Number(item.count);
+    }
+    return { run: rowToRun(row), traceCounts, eventCountsByLevel,
+      slowestSpans: searchSpans({ runId, sort: 'slowest', limit: 10 })
+        .filter((span) => span.durationMs != null),
+      topErrors: getRecentErrors({ runId, limit: 10 }), loopBursts: getLoopBursts({ runId }) };
+  }
+
+  function compareRuns(baseRunId: string, targetRunId: string): RunComparisonResult | null {
+    const base = getRunSummary(baseRunId); const target = getRunSummary(targetRunId);
+    if (!base || !target) return null;
+    const stats = (runId: string): Map<string, DbRow> => {
+      const rows = db.prepare(`SELECT kind, name, COUNT(*) AS count,
+        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+        AVG(duration_ms) AS average, MAX(duration_ms) AS maximum
+        FROM spans WHERE run_id = ? GROUP BY kind, name`).all(runId) as DbRow[];
+      return new Map(rows.map((row) => [JSON.stringify([row.kind, row.name]), row]));
+    };
+    const a = stats(baseRunId); const b = stats(targetRunId);
+    const keys = new Set([...a.keys(), ...b.keys()]);
+    const spanPerfDiff = [...keys].map((key) => {
+      const left = a.get(key); const right = b.get(key);
+      const [kind, name] = JSON.parse(key) as [SpanKind, string];
+      const baseAvgDurationMs = left?.average == null ? null : Number(left.average);
+      const targetAvgDurationMs = right?.average == null ? null : Number(right.average);
+      return { kind, name, baseCount: Number(left?.count ?? 0), targetCount: Number(right?.count ?? 0),
+        baseErrorCount: Number(left?.errors ?? 0), targetErrorCount: Number(right?.errors ?? 0),
+        baseAvgDurationMs, targetAvgDurationMs,
+        baseMaxDurationMs: left?.maximum == null ? null : Number(left.maximum),
+        targetMaxDurationMs: right?.maximum == null ? null : Number(right.maximum),
+        avgDurationDeltaMs: baseAvgDurationMs == null || targetAvgDurationMs == null ? null : targetAvgDurationMs - baseAvgDurationMs };
+    });
+    const baseErrors = new Set(getErrorGroups({ runId: baseRunId, limit: Number.MAX_SAFE_INTEGER }).map((group) => group.signature));
+    const targetErrors = new Set(getErrorGroups({ runId: targetRunId, limit: Number.MAX_SAFE_INTEGER }).map((group) => group.signature));
+    const baseRate = base.traceCounts.total ? base.traceCounts.error / base.traceCounts.total : 0;
+    const targetRate = target.traceCounts.total ? target.traceCounts.error / target.traceCounts.total : 0;
+    return { baseRun: base.run, targetRun: target.run, gitChanged: {
+      branchChanged: base.run.gitBranch !== target.run.gitBranch, commitChanged: base.run.gitCommit !== target.run.gitCommit,
+      baseBranch: base.run.gitBranch ?? null, targetBranch: target.run.gitBranch ?? null,
+      baseCommit: base.run.gitCommit ?? null, targetCommit: target.run.gitCommit ?? null,
+      baseDirty: Boolean(base.run.gitDirty), targetDirty: Boolean(target.run.gitDirty),
+    }, summaryDiff: {
+      baseTraces: base.traceCounts.total, targetTraces: target.traceCounts.total,
+      baseErrors: base.traceCounts.error, targetErrors: target.traceCounts.error,
+      baseErrorRate: baseRate, targetErrorRate: targetRate, errorRateDelta: targetRate - baseRate,
+      baseLoops: base.traceCounts.loopDetected, targetLoops: target.traceCounts.loopDetected,
+    }, spanPerfDiff, newErrors: [...targetErrors].filter((key) => !baseErrors.has(key)),
+    resolvedErrors: [...baseErrors].filter((key) => !targetErrors.has(key)) };
+  }
+
+  function compareTraces(traceAId: string, traceBId: string): TraceComparisonResult | null {
+    const a = getTraceDetail(traceAId); const b = getTraceDetail(traceBId);
+    if (!a || !b) return null;
+    const index = (spans: SpanRecord[]): Map<string, { span: SpanRecord; occurrence: number }> => {
+      const result = new Map<string, { span: SpanRecord; occurrence: number }>();
+      const counts = new Map<string, number>();
+      for (const span of spans) {
+        const name = JSON.stringify([span.kind, span.name]);
+        const occurrence = (counts.get(name) ?? 0) + 1;
+        counts.set(name, occurrence);
+        result.set(JSON.stringify([span.kind, span.name, occurrence]), { span, occurrence });
+      }
+      return result;
+    };
+    const left = index(a.spans); const right = index(b.spans);
+    const keys = new Set([...left.keys(), ...right.keys()]);
+    const spanDiffs: TraceSpanDiff[] = [...keys].map((key) => {
+      const x = left.get(key); const y = right.get(key);
+      const spanA = x?.span; const spanB = y?.span;
+      const span = spanA ?? spanB!;
+      const metaDiff: TraceSpanDiff['metaDiff'] = Object.create(null);
+      for (const metaKey of new Set([...Object.keys(spanA?.meta ?? {}), ...Object.keys(spanB?.meta ?? {})])) {
+        const valueA = spanA?.meta && Object.hasOwn(spanA.meta, metaKey) ? spanA.meta[metaKey] : undefined;
+        const valueB = spanB?.meta && Object.hasOwn(spanB.meta, metaKey) ? spanB.meta[metaKey] : undefined;
+        if (!isDeepStrictEqual(valueA, valueB)) metaDiff[metaKey] = { a: valueA, b: valueB };
+      }
+      const durationMsA = spanA?.durationMs ?? null; const durationMsB = spanB?.durationMs ?? null;
+      return { key, kind: span.kind, name: span.name, occurrence: (x ?? y)!.occurrence,
+        spanIdA: spanA?.spanId ?? null, spanIdB: spanB?.spanId ?? null,
+        statusA: spanA?.status ?? null, statusB: spanB?.status ?? null, durationMsA, durationMsB,
+        durationDeltaMs: durationMsA == null || durationMsB == null ? null : durationMsB - durationMsA,
+        metaDiff, errorA: spanA?.error ?? null, errorB: spanB?.error ?? null };
+    });
+    return { traceA: a.trace, traceB: b.trace,
+      durationDeltaMs: a.trace.durationMs == null || b.trace.durationMs == null ? null : b.trace.durationMs - a.trace.durationMs,
+      spanDiffs };
+  }
+
+  function getCollectorStatus(): CollectorStatusInfo {
+    let dbSizeBytes = 0;
+    if (isFileDb(resolvedPath)) {
+      for (const filename of [resolvedPath, `${resolvedPath}-wal`, `${resolvedPath}-shm`]) {
+        try { dbSizeBytes += fs.statSync(filename).size; } catch { /* File may not exist. */ }
+      }
+    }
+    const running = db.prepare(`SELECT COUNT(*) AS total,
+      SUM(CASE WHEN started_at < ? THEN 1 ELSE 0 END) AS stuck FROM traces WHERE status = 'running'`).get(Date.now() - 30_000) as DbRow;
+    const time = db.prepare(`SELECT MIN(stamp) AS oldest, MAX(stamp) AS newest FROM (
+      SELECT started_at AS stamp FROM runs UNION ALL SELECT started_at FROM traces
+      UNION ALL SELECT started_at FROM spans UNION ALL SELECT created_at FROM events)`).get() as DbRow;
+    return { dbPath: resolvedPath, dbSizeBytes, counts: getHealth().counts,
+      runningTraceCount: Number(running.total), stuckRunningTraceCount: Number(running.stuck ?? 0),
+      oldestRecordAt: time.oldest == null ? null : Number(time.oldest),
+      newestRecordAt: time.newest == null ? null : Number(time.newest) };
   }
 
   function clearBurstCaches(
@@ -1739,6 +2050,16 @@ export function openDatabase(dbPath?: string): LdbgDatabase {
     queryTraces,
     getTraceDetail,
     queryEvents,
+    getRecentErrors,
+    getErrorGroups,
+    searchSpans,
+    getSpanDetail,
+    getRunSummary,
+    getLoopBursts,
+    searchBySource,
+    compareRuns,
+    compareTraces,
+    getCollectorStatus,
     clearData,
     pruneRetention,
     getHealth,
