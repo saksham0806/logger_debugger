@@ -153,3 +153,56 @@ To make AI coding assistants instrument new code and avoid silent `try/catch` fa
 pnpm test
 python3 -m unittest discover -s tests/python -v
 ```
+
+## 9. MCP Server (`ldbg mcp`)
+
+`ldbg mcp` starts a read-only MCP server over stdio and reads the same SQLite database as the collector. It works while the HTTP collector is stopped. The database path follows `--db PATH`, `LDBG_DB_PATH`, `LDBG_HOME/ldbg.db`, then `~/.local/share/ldbg/ldbg.db`.
+
+Add this configuration to an MCP client, replacing the absolute path with the location of this repository:
+
+```json
+{
+  "mcpServers": {
+    "ldbg": {
+      "command": "ldbg",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+If `ldbg` is not on `PATH`, use the compiled CLI directly:
+
+```json
+{
+  "mcpServers": {
+    "ldbg": {
+      "command": "node",
+      "args": ["/absolute/path/to/logger_debugger/dist/src/cli.js", "mcp"]
+    }
+  }
+}
+```
+
+Use `"args": ["mcp", "--db", "/absolute/path/to/ldbg.db"]` to select a database explicitly.
+
+All tools are read-only:
+
+| Tool | Purpose |
+|---|---|
+| `list_projects` | List projects in the database. |
+| `list_runs` | List recent runs, optionally filtered by project. |
+| `get_recent_errors` | Find recent trace and standalone event errors. |
+| `get_error_groups` | Group recurring errors by normalized signature. |
+| `search_traces` | Search traces by project, run, text, status, commit, or time. |
+| `search_spans` | Search spans by name, kind, status, duration, text, or time. |
+| `get_trace_detail` | Read a trace and its depth-ordered spans and events. |
+| `inspect_span` | Read a span with its direct children and attached events. |
+| `tail_events` | Read the newest events in chronological order. |
+| `search_events` | Search events by text, severity, source, commit, or time. |
+| `get_run_summary` | Summarize traces, events, errors, and loops for a run. |
+| `get_loop_bursts` | Find collapsed trace and event bursts. |
+| `search_by_source` | Find spans and events at a source file and optional line. |
+| `compare_runs` | Compare errors, latency, and Git metadata across runs. |
+| `compare_traces` | Compare span trees and metadata across traces. |
+| `get_collector_status` | Read database health and HTTP collector reachability. |

@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { openDatabase } from '../src/db.ts';
 import { runWrappedProcess } from '../src/runner.ts';
 import { startServer } from '../src/server.ts';
@@ -168,6 +170,32 @@ test('built dist/web and dist/src/cli.js exist and server serves Web UI HTML and
 
   const api404 = await fetch(`${srv.url}/v1/nonexistent`);
   assert.equal(api404.status, 404);
+});
+
+test('compiled CLI serves MCP over stdio and exits cleanly', { timeout: 10_000 }, async (t) => {
+  const ldbgHome = makeTempDir(t, 'ldbg-e2e-mcp-home-');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [DIST_CLI_JS, 'mcp'],
+    env: { PATH: process.env.PATH ?? '', LDBG_HOME: ldbgHome, LDBG_DB_PATH: '', LDBG_URL: '' },
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'ldbg-compiled-test', version: '1.0.0' });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  t.after(async () => { await transport.close(); });
+
+  await client.connect(transport);
+  const child = (transport as unknown as { _process: ChildProcess })._process;
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  assert.equal((await client.listTools()).tools.length, 16);
+  const startedAt = Date.now();
+  await client.close();
+  assert.deepEqual(await exit, { code: 0, signal: null });
+  assert.ok(Date.now() - startedAt < 2000, 'MCP server did not exit within 2 seconds');
+  assert.doesNotMatch(stderr, /ExperimentalWarning/);
 });
 
 test('compiled dist/src/cli.js daemon serves compiled dist/web UI over HTTP', async (t) => {

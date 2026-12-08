@@ -25,6 +25,9 @@ When working in a repository where `ldbg` (`ldbg.py` / `ldbg.ts` or the `ldbg` C
    - On local cross-port backends (e.g., Vite on `:5173` calling FastAPI on `:8000` or Express on `:3001`), configure CORS middleware to allow `traceparent` (e.g. FastAPI `allow_headers=["Content-Type", "traceparent"]`, Express `allowedHeaders: ["Content-Type", "traceparent"]`).
    - Browser `ldbg.init({ captureFetch: true })` automatically injects W3C `traceparent` on same-origin and loopback requests (`localhost` / `127.0.0.1`). If you implement or wrap a custom HTTP client bypassing `window.fetch`, forward the active `traceparent` header explicitly on local backend requests.
 
+5. **Investigate Runtime Bugs with MCP:**
+   - When the `ldbg` MCP server is connected, use its read-only tools to inspect runtime behavior before drawing conclusions. Start with `get_error_groups`, `get_recent_errors`, `get_run_summary`, `get_loop_bursts`, `search_traces`, `search_spans`, and `search_events`. Use `search_by_source`, `get_trace_detail`, and `inspect_span` to locate the failing code and inspect relevant context. Use `compare_runs` and `compare_traces` to check regressions, and `get_collector_status` to check database and collector health.
+
 ### Quick Examples
 
 **Python (FastAPI / RAG / ML):**
